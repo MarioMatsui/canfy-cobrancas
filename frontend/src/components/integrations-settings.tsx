@@ -80,7 +80,11 @@ export function IntegrationsSettings() {
   });
 
   const refresh = async () => {
-    await queryClient.invalidateQueries({ queryKey: ['integrations'] });
+    await Promise.all([
+      queryClient.invalidateQueries({ queryKey: ['integrations'] }),
+      // a seção de médicos lê o mesmo endpoint sob outra chave
+      queryClient.invalidateQueries({ queryKey: ['medical-integrations'] }),
+    ]);
   };
 
   const createMutation = useMutation({

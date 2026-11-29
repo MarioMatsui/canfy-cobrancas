@@ -20,7 +20,8 @@ const statusColors: Record<string, string> = {
 export default function WebhooksPage() {
   const { data, isLoading } = useQuery<{ data: WebhookLog[]; total: number }>({
     queryKey: ['webhooks-logs'],
-    queryFn: () => api.get('/webhooks/logs').then((r) => r.data),
+    // a tela não exibe o payload bruto dos eventos
+    queryFn: () => api.get('/webhooks/logs', { params: { fields: 'summary' } }).then((r) => r.data),
   });
 
   const formatDate = (date: string) =>

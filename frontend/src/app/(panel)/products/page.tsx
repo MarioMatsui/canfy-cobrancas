@@ -1,6 +1,6 @@
 'use client';
 
-import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
+import { keepPreviousData, useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import type { AxiosError } from 'axios';
 import {
   AlertTriangle,
@@ -18,6 +18,7 @@ import { useEffect, useMemo, useState } from 'react';
 import { useRouter } from 'next/navigation';
 import toast from 'react-hot-toast';
 import api from '@/lib/api';
+import { REFERENCE_STALE_TIME } from '@/lib/query-keys';
 import { useAuth } from '@/contexts/auth';
 import { PhytocannabinoidPicker, type Phytocannabinoid, type PhytocannabinoidTag } from './phytocannabinoids-picker';
 
@@ -249,20 +250,26 @@ export default function ProductsPage() {
         })
         .then((response) => response.data),
     enabled: isAdmin,
+    // troca de página/filtro mantém a lista anterior até a nova chegar
+    placeholderData: keepPreviousData,
   });
 
   const phytocannabinoidsQuery = useQuery<Phytocannabinoid[]>({
     queryKey: ['product-phytocannabinoids'],
     queryFn: () => api.get('/products/phytocannabinoids').then(response => response.data),
     enabled: isAdmin && showForm,
-    staleTime: 60_000,
+    // catálogo de referência; invalidado sempre que um produto é salvo
+    staleTime: REFERENCE_STALE_TIME,
   });
 
   const suppliersQuery = useQuery<SupplierResponse>({
     queryKey: ['product-suppliers'],
     queryFn: () =>
       api
-        .get('/subaccounts', { params: { page: 1, limit: 100, active: true, type: 'SUPPLIER' } })
+        .get('/subaccounts', {
+          // o seletor não exibe o status Asaas: evita consultá-lo a cada carga
+          params: { page: 1, limit: 100, active: true, type: 'SUPPLIER', includeAsaasStatus: false },
+        })
         .then((response) => response.data),
     enabled: isAdmin,
   });

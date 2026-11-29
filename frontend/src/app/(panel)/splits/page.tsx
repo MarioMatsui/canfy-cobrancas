@@ -12,7 +12,7 @@ interface SplitHistory {
   status: string;
   createdAt: string;
   charge: { asaasId: string; value: number; status: string; customerName: string; description: string };
-  receiverSubaccount: { name: string; type: string };
+  receiver: { name: string; type: string };
 }
 
 interface RevenueItem {
@@ -109,12 +109,12 @@ export default function SplitsPage() {
                 <tr key={sr.id} className="hover:bg-gray-50">
                   <td className="px-6 py-4">
                     <div className="flex items-center gap-2">
-                      {sr.receiverSubaccount.type === 'DOCTOR' ? (
+                      {sr.receiver.type === 'DOCTOR' ? (
                         <Stethoscope size={16} className="text-blue-500" />
                       ) : (
                         <Package size={16} className="text-orange-500" />
                       )}
-                      <span className="font-medium text-sm">{sr.receiverSubaccount.name}</span>
+                      <span className="font-medium text-sm">{sr.receiver.name}</span>
                     </div>
                   </td>
                   <td className="px-6 py-4 text-sm text-gray-600">{sr.charge.customerName}</td>

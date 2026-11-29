@@ -1,11 +1,13 @@
 'use client';
 
-import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
+import { keepPreviousData, useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import type { AxiosError } from 'axios';
 import { ClipboardCopy, Plus, Trash2, X } from 'lucide-react';
-import { useMemo, useState } from 'react';
+import { memo, useCallback, useMemo, useState } from 'react';
 import toast from 'react-hot-toast';
 import api from '@/lib/api';
+import { invalidateFinancialData } from '@/lib/query-keys';
+import { useDebouncedValue } from '@/lib/use-debounced-value';
 
 type OrderKind = 'PRODUCT' | 'CONSULTATION';
 type FulfillmentType = 'NATIONAL' | 'INTERNATIONAL';
@@ -175,10 +177,44 @@ const billingLabel: Record<string, string> = {
   UNDEFINED: 'Link / múltiplos',
 };
 
+function groupedSplits(charge: Charge) {
+  const grouped = new Map<
+    string,
+    { id: string; name: string; type: string; value: number; rules: string[] }
+  >();
+
+  charge.splits
+    .filter((split) => split.calculatedValue != null)
+    .forEach((split) => {
+      const rule =
+        split.calculationType === 'FIXED'
+          ? money(split.fixedValue) + ' fixo'
+          : Number(split.percentage || 0) + '%';
+      const current = grouped.get(split.subaccount.id);
+
+      if (current) {
+        current.value += Number(split.calculatedValue || 0);
+        if (!current.rules.includes(rule)) current.rules.push(rule);
+        return;
+      }
+
+      grouped.set(split.subaccount.id, {
+        id: split.subaccount.id,
+        name: split.subaccount.name,
+        type: split.subaccount.type,
+        value: Number(split.calculatedValue || 0),
+        rules: [rule],
+      });
+    });
+
+  return Array.from(grouped.values());
+}
+
 export default function ChargesPage() {
   const queryClient = useQueryClient();
   const [page, setPage] = useState(1);
   const [search, setSearch] = useState('');
+  const debouncedSearch = useDebouncedValue(search);
   const [status, setStatus] = useState('');
   const [showForm, setShowForm] = useState(false);
   const [createdLink, setCreatedLink] = useState('');
@@ -200,26 +236,35 @@ export default function ChargesPage() {
   const [notes, setNotes] = useState('');
 
   const charges = useQuery<PageResponse>({
-    queryKey: ['charges', page, search, status],
+    queryKey: ['charges', page, debouncedSearch, status],
     queryFn: () =>
       api
         .get('/charges', {
           params: {
             page,
             limit: 20,
-            search: search || undefined,
+            search: debouncedSearch || undefined,
             orderStatus: status || undefined,
+            // a listagem não usa QR Code/copia-e-cola nem o array de pagamentos
+            compact: true,
           },
         })
         .then((response) => response.data),
+    // troca de página/filtro mantém a tabela anterior até a nova chegar
+    placeholderData: keepPreviousData,
   });
 
+  // Dados do formulário: só são carregados quando o formulário é aberto.
   const subaccounts = useQuery<{ data: Subaccount[] }>({
     queryKey: ['subaccounts-active'],
     queryFn: () =>
       api
-        .get('/subaccounts', { params: { limit: 100, active: true } })
+        .get('/subaccounts', {
+          // o seletor não exibe o status Asaas: evita consultá-lo a cada abertura
+          params: { limit: 100, active: true, includeAsaasStatus: false },
+        })
         .then((response) => response.data),
+    enabled: showForm,
   });
 
   const productQuery = useQuery<{ data: Product[] }>({
@@ -228,8 +273,11 @@ export default function ChargesPage() {
       api
         .get('/products', { params: { limit: 200, active: true, eligible: true } })
         .then((response) => response.data),
+    enabled: showForm,
   });
 
+  // Carregado de imediato: a validade padrão do link é calculada no clique em
+  // "Nova Cobrança".
   const settingsQuery = useQuery<Setting[]>({
     queryKey: ['settings-charge-form'],
     queryFn: () => api.get('/settings').then((response) => response.data),
@@ -489,14 +537,14 @@ export default function ChargesPage() {
     updateSplitDraft(row, { mode, value: inputNumber(nextValue) });
   };
 
-  const copy = async (value: string) => {
+  const copy = useCallback(async (value: string) => {
     try {
       await navigator.clipboard.writeText(value);
       toast.success('Link copiado');
     } catch {
       toast.error('Não foi possível copiar automaticamente');
     }
-  };
+  }, []);
 
   const create = useMutation({
     mutationFn: (payload: Record<string, unknown>) => api.post('/charges', payload),
@@ -504,7 +552,7 @@ export default function ChargesPage() {
       setCreatedLink(response.data.checkoutUrl || '');
       toast.success('Pedido criado sem criar pagamento no Asaas');
       reset();
-      queryClient.invalidateQueries({ queryKey: ['charges'] });
+      void invalidateFinancialData(queryClient);
     },
     onError: (error: unknown) => {
       toast.error(apiErrorMessage(error, 'Erro ao criar pedido'));
@@ -634,48 +682,20 @@ export default function ChargesPage() {
     });
   };
 
-  const cancel = async (id: string) => {
-    try {
-      await api.delete('/charges/' + id);
-      toast.success('Cobrança cancelada');
-      charges.refetch();
-    } catch (error: unknown) {
-      toast.error(apiErrorMessage(error, 'Erro ao cancelar'));
-    }
-  };
+  const cancel = useCallback(
+    async (id: string) => {
+      try {
+        await api.delete('/charges/' + id);
+        toast.success('Cobrança cancelada');
+        // atualiza a listagem e também dashboard/splits, que dependem do status
+        void invalidateFinancialData(queryClient);
+      } catch (error: unknown) {
+        toast.error(apiErrorMessage(error, 'Erro ao cancelar'));
+      }
+    },
+    [queryClient],
+  );
 
-  const groupedSplits = (charge: Charge) => {
-    const grouped = new Map<
-      string,
-      { id: string; name: string; type: string; value: number; rules: string[] }
-    >();
-
-    charge.splits
-      .filter((split) => split.calculatedValue != null)
-      .forEach((split) => {
-        const rule =
-          split.calculationType === 'FIXED'
-            ? money(split.fixedValue) + ' fixo'
-            : Number(split.percentage || 0) + '%';
-        const current = grouped.get(split.subaccount.id);
-
-        if (current) {
-          current.value += Number(split.calculatedValue || 0);
-          if (!current.rules.includes(rule)) current.rules.push(rule);
-          return;
-        }
-
-        grouped.set(split.subaccount.id, {
-          id: split.subaccount.id,
-          name: split.subaccount.name,
-          type: split.subaccount.type,
-          value: Number(split.calculatedValue || 0),
-          rules: [rule],
-        });
-      });
-
-    return Array.from(grouped.values());
-  };
 
   return (
     <div className="space-y-6">
@@ -1241,194 +1261,229 @@ export default function ChargesPage() {
         </select>
       </div>
 
-      <div className="bg-white rounded-xl border overflow-x-auto">
-        <table className="w-full min-w-[1050px]">
-          <thead className="bg-gray-50 border-b">
-            <tr>
-              {[
-                'Tipo',
-                'Cliente',
-                'Valor',
-                'Pagamento',
-                'Validade / venc.',
-                'Splits',
-                'Status',
-                'Ações',
-              ].map((heading) => (
-                <th
-                  key={heading}
-                  className="text-left px-4 py-3 text-sm font-medium text-gray-500"
-                >
-                  {heading}
-                </th>
-              ))}
-            </tr>
-          </thead>
-          <tbody className="divide-y">
-            {charges.isLoading ? (
-              <tr>
-                <td colSpan={8} className="text-center py-8">
-                  Carregando...
-                </td>
-              </tr>
-            ) : charges.data?.data.length === 0 ? (
-              <tr>
-                <td colSpan={8} className="text-center py-8">
-                  Nenhuma cobrança
-                </td>
-              </tr>
-            ) : (
-              charges.data?.data.map((charge) => {
-                const newSplits = groupedSplits(charge);
-                const displayStatus = charge.orderStatus || charge.status;
-                const paymentType = charge.latestPayment?.billingType || charge.billingType;
-                const canCancel =
-                  ['READY', 'PENDING_PAYMENT'].includes(displayStatus) ||
-                  (!charge.orderKind && ['PENDING', 'OVERDUE'].includes(charge.status));
-
-                return (
-                  <tr key={charge.id} className="align-top hover:bg-gray-50">
-                    <td className="px-4 py-3">
-                      <span
-                        className={
-                          'text-xs rounded-full px-2 py-1 ' +
-                          (charge.orderKind === 'PRODUCT'
-                            ? 'bg-emerald-100 text-emerald-800'
-                            : charge.orderKind === 'CONSULTATION'
-                              ? 'bg-blue-100 text-blue-800'
-                              : 'bg-gray-100')
-                        }
-                      >
-                        {charge.orderKind === 'PRODUCT'
-                          ? 'Produto'
-                          : charge.orderKind === 'CONSULTATION'
-                            ? 'Consulta'
-                            : 'Legado'}
-                      </span>
-                    </td>
-                    <td className="px-4 py-3">
-                      <div className="font-medium text-sm">{charge.customerName}</div>
-                      <div className="text-xs text-gray-400 max-w-[220px] truncate">
-                        {charge.description}
-                      </div>
-                    </td>
-                    <td className="px-4 py-3 font-semibold text-sm">
-                      {money(charge.totalAmount ?? charge.value)}
-                    </td>
-                    <td className="px-4 py-3 text-sm text-gray-600">
-                      {charge.orderKind && !charge.latestPayment
-                        ? 'Checkout CanFy'
-                        : billingLabel[paymentType] || paymentType || '—'}
-                      {charge.maxInstallments > 1 && (
-                        <div className="text-xs">até {charge.maxInstallments}x</div>
-                      )}
-                    </td>
-                    <td className="px-4 py-3 text-sm">
-                      {date(charge.orderKind ? charge.expiresAt : charge.dueDate)}
-                    </td>
-                    <td className="px-4 py-3 text-xs min-w-[230px]">
-                      {newSplits.length ? (
-                        <>
-                          {newSplits.map((split) => (
-                            <div
-                              key={split.id}
-                              className={
-                                split.type === 'DOCTOR'
-                                  ? 'text-blue-600'
-                                  : 'text-orange-600'
-                              }
-                            >
-                              {split.name}: {split.rules.join(' + ')} → {money(split.value)}
-                            </div>
-                          ))}
-                          <div className="text-green-700 font-medium">
-                            Principal: {money(charge.mainAccountValue)}
-                          </div>
-                        </>
-                      ) : charge.splits.length ? (
-                        <>
-                          {charge.splits.map((split) => (
-                            <div key={split.id}>
-                              {split.subaccount.name}:{' '}
-                              {split.fixedValue != null
-                                ? money(split.fixedValue)
-                                : Number(split.percentage || 0) + '%'}
-                            </div>
-                          ))}
-                          <div className="text-green-700">
-                            Principal: {charge.mainAccountPercentage}%
-                          </div>
-                        </>
-                      ) : (
-                        <div className="text-green-700">100% Conta Principal</div>
-                      )}
-                    </td>
-                    <td className="px-4 py-3">
-                      <span
-                        className={
-                          'text-xs rounded-full px-2 py-1 ' +
-                          (statusClass[displayStatus] || 'bg-gray-100')
-                        }
-                      >
-                        {statusLabel[displayStatus] || displayStatus}
-                      </span>
-                    </td>
-                    <td className="px-4 py-3 text-xs">
-                      <div className="flex flex-wrap gap-2">
-                        {charge.checkoutUrl && (
-                          <button
-                            onClick={() => copy(charge.checkoutUrl!)}
-                            className="text-blue-600"
-                          >
-                            Copiar link
-                          </button>
-                        )}
-                        {!charge.orderKind && charge.invoiceUrl && (
-                          <a
-                            href={charge.invoiceUrl}
-                            target="_blank"
-                            rel="noreferrer"
-                            className="text-blue-500"
-                          >
-                            Link Asaas
-                          </a>
-                        )}
-                        {canCancel && (
-                          <button
-                            onClick={() => cancel(charge.id)}
-                            className="text-red-500"
-                          >
-                            Cancelar
-                          </button>
-                        )}
-                      </div>
-                    </td>
-                  </tr>
-                );
-              })
-            )}
-          </tbody>
-        </table>
-      </div>
-
-      {charges.data && charges.data.totalPages > 1 && (
-        <div className="flex justify-center gap-2">
-          {Array.from({ length: charges.data.totalPages }, (_, index) => index + 1).map(
-            (pageNumber) => (
-              <button
-                key={pageNumber}
-                onClick={() => setPage(pageNumber)}
-                className={
-                  'px-3 py-1 rounded-lg text-sm ' +
-                  (pageNumber === page ? 'bg-blue-600 text-white' : 'bg-gray-100')
-                }
-              >
-                {pageNumber}
-              </button>
-            ),
-          )}
-        </div>
-      )}
+      <ChargesTable
+        data={charges.data}
+        isLoading={charges.isLoading}
+        page={page}
+        onPageChange={setPage}
+        onCopy={copy}
+        onCancel={cancel}
+      />
     </div>
   );
 }
+
+type ChargesTableProps = {
+  data: PageResponse | undefined;
+  isLoading: boolean;
+  page: number;
+  onPageChange: (page: number) => void;
+  onCopy: (value: string) => void;
+  onCancel: (id: string) => void;
+};
+
+/**
+ * Tabela de cobranças isolada e memoizada: digitar no formulário de nova
+ * cobrança (que vive no mesmo componente de página) não re-renderiza a tabela.
+ */
+const ChargesTable = memo(function ChargesTable({
+  data,
+  isLoading,
+  page,
+  onPageChange,
+  onCopy,
+  onCancel,
+}: ChargesTableProps) {
+  return (
+    <>
+        <div className="bg-white rounded-xl border overflow-x-auto">
+          <table className="w-full min-w-[1050px]">
+            <thead className="bg-gray-50 border-b">
+              <tr>
+                {[
+                  'Tipo',
+                  'Cliente',
+                  'Valor',
+                  'Pagamento',
+                  'Validade / venc.',
+                  'Splits',
+                  'Status',
+                  'Ações',
+                ].map((heading) => (
+                  <th
+                    key={heading}
+                    className="text-left px-4 py-3 text-sm font-medium text-gray-500"
+                  >
+                    {heading}
+                  </th>
+                ))}
+              </tr>
+            </thead>
+            <tbody className="divide-y">
+              {isLoading ? (
+                <tr>
+                  <td colSpan={8} className="text-center py-8">
+                    Carregando...
+                  </td>
+                </tr>
+              ) : data?.data.length === 0 ? (
+                <tr>
+                  <td colSpan={8} className="text-center py-8">
+                    Nenhuma cobrança
+                  </td>
+                </tr>
+              ) : (
+                data?.data.map((charge) => {
+                  const newSplits = groupedSplits(charge);
+                  const displayStatus = charge.orderStatus || charge.status;
+                  const paymentType = charge.latestPayment?.billingType || charge.billingType;
+                  const canCancel =
+                    ['READY', 'PENDING_PAYMENT'].includes(displayStatus) ||
+                    (!charge.orderKind && ['PENDING', 'OVERDUE'].includes(charge.status));
+
+                  return (
+                    <tr key={charge.id} className="align-top hover:bg-gray-50">
+                      <td className="px-4 py-3">
+                        <span
+                          className={
+                            'text-xs rounded-full px-2 py-1 ' +
+                            (charge.orderKind === 'PRODUCT'
+                              ? 'bg-emerald-100 text-emerald-800'
+                              : charge.orderKind === 'CONSULTATION'
+                                ? 'bg-blue-100 text-blue-800'
+                                : 'bg-gray-100')
+                          }
+                        >
+                          {charge.orderKind === 'PRODUCT'
+                            ? 'Produto'
+                            : charge.orderKind === 'CONSULTATION'
+                              ? 'Consulta'
+                              : 'Legado'}
+                        </span>
+                      </td>
+                      <td className="px-4 py-3">
+                        <div className="font-medium text-sm">{charge.customerName}</div>
+                        <div className="text-xs text-gray-400 max-w-[220px] truncate">
+                          {charge.description}
+                        </div>
+                      </td>
+                      <td className="px-4 py-3 font-semibold text-sm">
+                        {money(charge.totalAmount ?? charge.value)}
+                      </td>
+                      <td className="px-4 py-3 text-sm text-gray-600">
+                        {charge.orderKind && !charge.latestPayment
+                          ? 'Checkout CanFy'
+                          : billingLabel[paymentType] || paymentType || '—'}
+                        {charge.maxInstallments > 1 && (
+                          <div className="text-xs">até {charge.maxInstallments}x</div>
+                        )}
+                      </td>
+                      <td className="px-4 py-3 text-sm">
+                        {date(charge.orderKind ? charge.expiresAt : charge.dueDate)}
+                      </td>
+                      <td className="px-4 py-3 text-xs min-w-[230px]">
+                        {newSplits.length ? (
+                          <>
+                            {newSplits.map((split) => (
+                              <div
+                                key={split.id}
+                                className={
+                                  split.type === 'DOCTOR'
+                                    ? 'text-blue-600'
+                                    : 'text-orange-600'
+                                }
+                              >
+                                {split.name}: {split.rules.join(' + ')} → {money(split.value)}
+                              </div>
+                            ))}
+                            <div className="text-green-700 font-medium">
+                              Principal: {money(charge.mainAccountValue)}
+                            </div>
+                          </>
+                        ) : charge.splits.length ? (
+                          <>
+                            {charge.splits.map((split) => (
+                              <div key={split.id}>
+                                {split.subaccount.name}:{' '}
+                                {split.fixedValue != null
+                                  ? money(split.fixedValue)
+                                  : Number(split.percentage || 0) + '%'}
+                              </div>
+                            ))}
+                            <div className="text-green-700">
+                              Principal: {charge.mainAccountPercentage}%
+                            </div>
+                          </>
+                        ) : (
+                          <div className="text-green-700">100% Conta Principal</div>
+                        )}
+                      </td>
+                      <td className="px-4 py-3">
+                        <span
+                          className={
+                            'text-xs rounded-full px-2 py-1 ' +
+                            (statusClass[displayStatus] || 'bg-gray-100')
+                          }
+                        >
+                          {statusLabel[displayStatus] || displayStatus}
+                        </span>
+                      </td>
+                      <td className="px-4 py-3 text-xs">
+                        <div className="flex flex-wrap gap-2">
+                          {charge.checkoutUrl && (
+                            <button
+                              onClick={() => onCopy(charge.checkoutUrl!)}
+                              className="text-blue-600"
+                            >
+                              Copiar link
+                            </button>
+                          )}
+                          {!charge.orderKind && charge.invoiceUrl && (
+                            <a
+                              href={charge.invoiceUrl}
+                              target="_blank"
+                              rel="noreferrer"
+                              className="text-blue-500"
+                            >
+                              Link Asaas
+                            </a>
+                          )}
+                          {canCancel && (
+                            <button
+                              onClick={() => onCancel(charge.id)}
+                              className="text-red-500"
+                            >
+                              Cancelar
+                            </button>
+                          )}
+                        </div>
+                      </td>
+                    </tr>
+                  );
+                })
+              )}
+            </tbody>
+          </table>
+        </div>
+
+        {data && data.totalPages > 1 && (
+          <div className="flex justify-center gap-2">
+            {Array.from({ length: data.totalPages }, (_, index) => index + 1).map(
+              (pageNumber) => (
+                <button
+                  key={pageNumber}
+                  onClick={() => onPageChange(pageNumber)}
+                  className={
+                    'px-3 py-1 rounded-lg text-sm ' +
+                    (pageNumber === page ? 'bg-blue-600 text-white' : 'bg-gray-100')
+                  }
+                >
+                  {pageNumber}
+                </button>
+              ),
+            )}
+          </div>
+        )}
+    </>
+  );
+});

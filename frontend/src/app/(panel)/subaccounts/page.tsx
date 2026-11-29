@@ -1,12 +1,14 @@
 'use client';
 
-import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query';
+import { keepPreviousData, useQuery, useMutation, useQueryClient } from '@tanstack/react-query';
 import { Plus, Search, ToggleLeft, ToggleRight, History, Stethoscope, Package, Users as UsersIcon, X, Link2, Trash2, MailCheck, Pencil } from 'lucide-react';
 import { useState, useRef, useEffect } from 'react';
 import DoctorsProfessionalSection from './DoctorsProfessionalSection';
 import Link from 'next/link';
 import toast from 'react-hot-toast';
 import api from '@/lib/api';
+import { invalidateSubaccountData } from '@/lib/query-keys';
+import { useDebouncedValue } from '@/lib/use-debounced-value';
 
 type SubaccountType = 'DOCTOR' | 'SUPPLIER' | 'OTHER';
 type FulfillmentType = 'NATIONAL' | 'INTERNATIONAL';
@@ -87,6 +89,7 @@ export default function SubaccountsPage() {
   // Stable per-form key prevents a network retry from creating a second Asaas account.
   const creationKey = useRef<string | null>(null);
   const [search, setSearch] = useState('');
+  const debouncedSearch = useDebouncedValue(search);
   const [typeFilter, setTypeFilter] = useState<SubaccountType | ''>('');
   useEffect(()=>{
     if(new URLSearchParams(window.location.search).get('type')==='DOCTOR')setTypeFilter('DOCTOR');
@@ -126,11 +129,12 @@ export default function SubaccountsPage() {
 
   const docType = getDocumentType(formCpfCnpj);
 
-  const { data, isLoading, refetch } = useQuery<PaginatedResponse>({
-    queryKey: ['subaccounts', page, search, typeFilter],
+  const { data, isLoading } = useQuery<PaginatedResponse>({
+    queryKey: ['subaccounts', page, debouncedSearch, typeFilter],
     enabled:typeFilter!=='DOCTOR',
     queryFn: () =>
-      api.get('/subaccounts', { params: { page, limit: 20, search, ...(typeFilter && { type: typeFilter }) } }).then((r) => r.data),
+      api.get('/subaccounts', { params: { page, limit: 20, search: debouncedSearch, ...(typeFilter && { type: typeFilter }) } }).then((r) => r.data),
+    placeholderData: keepPreviousData,
   });
 
   const { data: history, isLoading: historyLoading } = useQuery<FinancialHistory>({
@@ -154,7 +158,7 @@ export default function SubaccountsPage() {
       creationKey.current = null;
       toast.success('Subconta criada com sucesso!');
       resetForm();
-      queryClient.invalidateQueries({ queryKey: ['subaccounts'] });
+      void invalidateSubaccountData(queryClient);
     },
     onError: (error: unknown) => {
       const err = error as { response?: { data?: { details?: { errors?: { description?: string }[] }; message?: string } } };
@@ -175,7 +179,7 @@ export default function SubaccountsPage() {
     onSuccess: () => {
       toast.success('Conta vinculada com sucesso!');
       resetForm();
-      queryClient.invalidateQueries({ queryKey: ['subaccounts'] });
+      void invalidateSubaccountData(queryClient);
     },
     onError: (error: unknown) => {
       const err = error as { response?: { data?: { message?: string } } };
@@ -197,9 +201,7 @@ export default function SubaccountsPage() {
     onSuccess: () => {
       toast.success('Metadados da subconta atualizados');
       setEditId(null);
-      queryClient.invalidateQueries({ queryKey: ['subaccounts'] });
-      queryClient.invalidateQueries({ queryKey: ['subaccounts-active'] });
-      queryClient.invalidateQueries({ queryKey: ['products-active'] });
+      void invalidateSubaccountData(queryClient);
     },
     onError: (error: unknown) => {
       const err = error as { response?: { data?: { message?: string | string[] } } };
@@ -216,7 +218,7 @@ export default function SubaccountsPage() {
     onMutate: (id: string) => setResendingId(id),
     onSuccess: () => {
       toast.success('Novo link de ativação enviado pelo Asaas.');
-      queryClient.invalidateQueries({ queryKey: ['subaccounts'] });
+      void invalidateSubaccountData(queryClient);
     },
     onError: (error: unknown) => {
       const err = error as { response?: { data?: { details?: { errors?: { description?: string }[] }; message?: string } } };
@@ -366,7 +368,7 @@ export default function SubaccountsPage() {
     try {
       await api.patch(`/subaccounts/${id}/toggle`);
       toast.success('Status atualizado');
-      refetch();
+      void invalidateSubaccountData(queryClient);
     } catch {
       toast.error('Erro ao atualizar status');
     }
@@ -377,7 +379,7 @@ export default function SubaccountsPage() {
     try {
       await api.delete(`/subaccounts/${id}`);
       toast.success('Subconta excluída');
-      refetch();
+      void invalidateSubaccountData(queryClient);
     } catch {
       toast.error('Erro ao excluir subconta');
     }

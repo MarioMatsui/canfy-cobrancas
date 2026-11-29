@@ -1147,8 +1147,19 @@ export class ChargesService {
   }
 
   private async acquireLock(tx: Prisma.TransactionClient, key: string) {
+    // pg_advisory_xact_lock() retorna o tipo PostgreSQL "void"; selecionado
+    // diretamente, o Prisma falha ao desserializar a coluna (P2010) e o
+    // cancelamento terminava em HTTP 500. Mesmo padrão já usado no checkout
+    // público: o CTE materializado executa o lock e devolve um inteiro.
+    // O lock continua transaction-scoped e com a mesma chave.
     await tx.$queryRaw(
-      Prisma.sql`SELECT pg_advisory_xact_lock(hashtextextended(${key}, 0))`,
+      Prisma.sql`
+        WITH acquired_lock AS MATERIALIZED (
+          SELECT pg_advisory_xact_lock(hashtextextended(${key}, 0))
+        )
+        SELECT 1 AS locked
+        FROM acquired_lock
+      `,
     );
   }
 
