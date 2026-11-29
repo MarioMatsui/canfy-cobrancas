@@ -160,6 +160,10 @@ export function CheckoutClient({ publicToken }: { publicToken: string }) {
     if (!isPending) return;
 
     const interval = window.setInterval(() => {
+      // Com a aba oculta (ex.: cliente no app do banco pagando o Pix) não há
+      // ninguém vendo a tela: o polling pausa e, ao voltar, o listener de
+      // visibilidade abaixo atualiza o status imediatamente.
+      if (document.visibilityState === 'hidden') return;
       void refreshSilently();
     }, PENDING_REFRESH_MS);
 

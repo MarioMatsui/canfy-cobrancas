@@ -48,6 +48,12 @@ type NewPaymentRecord = Prisma.PaymentGetPayload<{
 export class SyncService {
   private readonly logger = new Logger(SyncService.name);
 
+  // Travas de reentrada por processo. Uma execução pode levar mais que o
+  // intervalo do cron (centenas de consultas sequenciais ao Asaas); sem a trava,
+  // uma nova execução começava em paralelo sobre os mesmos pagamentos.
+  private chargeSyncRunning = false;
+  private balanceSyncRunning = false;
+
   constructor(
     private prisma: PrismaService,
     private asaas: AsaasService,
@@ -55,6 +61,19 @@ export class SyncService {
 
   @Cron(CronExpression.EVERY_5_MINUTES)
   async syncChargeStatuses() {
+    if (this.chargeSyncRunning) {
+      this.logger.warn('Sincronização de cobranças anterior ainda em andamento; esta execução foi ignorada.');
+      return;
+    }
+    this.chargeSyncRunning = true;
+    try {
+      await this.runChargeStatusSync();
+    } finally {
+      this.chargeSyncRunning = false;
+    }
+  }
+
+  private async runChargeStatusSync() {
     this.logger.log('Iniciando sincronização de status de cobranças...');
 
     const newPaymentsUpdated = await this.syncNewPayments();
@@ -243,6 +262,19 @@ export class SyncService {
 
   @Cron(CronExpression.EVERY_6_HOURS)
   async syncSubaccountBalances() {
+    if (this.balanceSyncRunning) {
+      this.logger.warn('Sincronização de saldos anterior ainda em andamento; esta execução foi ignorada.');
+      return;
+    }
+    this.balanceSyncRunning = true;
+    try {
+      await this.runSubaccountBalanceSync();
+    } finally {
+      this.balanceSyncRunning = false;
+    }
+  }
+
+  private async runSubaccountBalanceSync() {
     this.logger.log('Sincronizando saldos de subcontas...');
 
     const subaccounts = await this.prisma.subaccount.findMany({

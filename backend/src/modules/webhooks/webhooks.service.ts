@@ -106,13 +106,14 @@ export class WebhooksService {
     return { received: true };
   }
 
-  async getLogs(page = 1, limit = 50) {
+  async getLogs(page = 1, limit = 50, summary = false) {
     const skip = (page - 1) * limit;
     const [data, total] = await Promise.all([
       this.prisma.webhookLog.findMany({
         skip,
         take: limit,
         orderBy: { createdAt: 'desc' },
+        ...(summary ? { omit: { payload: true } } : {}),
       }),
       this.prisma.webhookLog.count(),
     ]);

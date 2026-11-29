@@ -127,3 +127,36 @@ describe('SyncService new Payment fallback', () => {
     await expect(service.syncNewPayments()).resolves.toBe(0);
   });
 });
+
+describe('SyncService reentrancy guard', () => {
+  it('skips a cron run while the previous charge sync is still running, then allows the next one', async () => {
+    let release!: () => void;
+    const blocker = new Promise<void>((resolve) => { release = resolve; });
+    const prisma = {
+      payment: { findMany: jest.fn().mockImplementation(async () => { await blocker; return []; }) },
+      charge: { findMany: jest.fn().mockResolvedValue([]) },
+    } as unknown as PrismaService;
+    const service = new SyncService(prisma, {} as AsaasService);
+
+    const first = service.syncChargeStatuses();
+    await new Promise((r) => setImmediate(r));
+    await service.syncChargeStatuses(); // concorrente: deve ser ignorada
+    expect((prisma as any).payment.findMany).toHaveBeenCalledTimes(1);
+
+    release();
+    await first;
+    await service.syncChargeStatuses();
+    expect((prisma as any).payment.findMany).toHaveBeenCalledTimes(2);
+  });
+
+  it('releases the lock even when a run fails', async () => {
+    const prisma = {
+      payment: { findMany: jest.fn().mockRejectedValueOnce(new Error('db down')).mockResolvedValue([]) },
+      charge: { findMany: jest.fn().mockResolvedValue([]) },
+    } as unknown as PrismaService;
+    const service = new SyncService(prisma, {} as AsaasService);
+    await expect(service.syncChargeStatuses()).rejects.toThrow('db down');
+    await service.syncChargeStatuses();
+    expect((prisma as any).payment.findMany).toHaveBeenCalledTimes(2);
+  });
+});

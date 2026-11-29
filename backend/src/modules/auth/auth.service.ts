@@ -2,6 +2,11 @@ import { Injectable, UnauthorizedException } from '@nestjs/common';
 import { JwtService } from '@nestjs/jwt';
 import { PrismaService } from '../../common/prisma/prisma.service';
 import * as crypto from 'crypto';
+import { promisify } from 'util';
+
+// Mesmo algoritmo/parametros de sempre; a versao assincrona apenas evita
+// bloquear o event loop durante as 100k iteracoes do PBKDF2.
+const pbkdf2 = promisify(crypto.pbkdf2);
 
 @Injectable()
 export class AuthService {
@@ -10,13 +15,13 @@ export class AuthService {
     private jwtService: JwtService,
   ) {}
 
-  private hashPassword(password: string, salt: string): string {
-    return crypto.pbkdf2Sync(password, salt, 100000, 64, 'sha512').toString('hex');
+  private async hashPassword(password: string, salt: string): Promise<string> {
+    return (await pbkdf2(password, salt, 100000, 64, 'sha512')).toString('hex');
   }
 
   async register(email: string, password: string, name: string, role: 'ADMIN' | 'ATTENDANT' = 'ATTENDANT') {
     const salt = crypto.randomBytes(32).toString('hex');
-    const hashedPassword = this.hashPassword(password, salt);
+    const hashedPassword = await this.hashPassword(password, salt);
 
     const user = await this.prisma.user.create({
       data: {
@@ -39,7 +44,7 @@ export class AuthService {
       throw new UnauthorizedException('Credenciais inválidas');
     }
 
-    const hashedPassword = this.hashPassword(password, user.salt);
+    const hashedPassword = await this.hashPassword(password, user.salt);
 
     if (hashedPassword !== user.password) {
       throw new UnauthorizedException('Credenciais inválidas');

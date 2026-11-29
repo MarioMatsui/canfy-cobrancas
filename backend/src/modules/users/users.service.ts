@@ -2,13 +2,17 @@ import { Injectable, BadRequestException, ForbiddenException } from '@nestjs/com
 import { PrismaService } from '../../common/prisma/prisma.service';
 import { CreateUserDto, UpdateProfileDto } from './users.dto';
 import * as crypto from 'crypto';
+import { promisify } from 'util';
+
+// Mesmo algoritmo/parametros de sempre, sem bloquear o event loop.
+const pbkdf2 = promisify(crypto.pbkdf2);
 
 @Injectable()
 export class UsersService {
   constructor(private prisma: PrismaService) {}
 
-  private hashPassword(password: string, salt: string): string {
-    return crypto.pbkdf2Sync(password, salt, 100000, 64, 'sha512').toString('hex');
+  private async hashPassword(password: string, salt: string): Promise<string> {
+    return (await pbkdf2(password, salt, 100000, 64, 'sha512')).toString('hex');
   }
 
   async findAll() {
@@ -30,7 +34,7 @@ export class UsersService {
     if (existing) throw new BadRequestException('Email já cadastrado');
 
     const salt = crypto.randomBytes(32).toString('hex');
-    const hashedPassword = this.hashPassword(dto.password, salt);
+    const hashedPassword = await this.hashPassword(dto.password, salt);
 
     const user = await this.prisma.user.create({
       data: {
@@ -64,7 +68,7 @@ export class UsersService {
     }
     if (dto.password) {
       const salt = crypto.randomBytes(32).toString('hex');
-      data.password = this.hashPassword(dto.password, salt);
+      data.password = await this.hashPassword(dto.password, salt);
       data.salt = salt;
     }
 

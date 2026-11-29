@@ -308,7 +308,7 @@ export class ChargesService {
   }
 
   async findAll(query: ListChargesDto) {
-    const { page = 1, limit = 20, status, orderStatus, orderKind, dateFrom, dateTo, search } = query;
+    const { page = 1, limit = 20, status, orderStatus, orderKind, dateFrom, dateTo, search, compact = false } = query;
     const where: Prisma.ChargeWhereInput = {};
 
     if (status) where.status = status;
@@ -328,19 +328,34 @@ export class ChargesService {
     }
 
     const [data, total, baseUrl] = await Promise.all([
-      this.prisma.charge.findMany({
-        where,
-        skip: (page - 1) * limit,
-        take: limit,
-        orderBy: { createdAt: 'desc' },
-        include: this.include(),
-      }),
+      compact
+        ? this.prisma.charge.findMany({
+            where,
+            skip: (page - 1) * limit,
+            take: limit,
+            orderBy: { createdAt: 'desc' },
+            omit: { pixQrCode: true, pixCopiaECola: true },
+            include: this.compactListInclude(),
+          })
+        : this.prisma.charge.findMany({
+            where,
+            skip: (page - 1) * limit,
+            take: limit,
+            orderBy: { createdAt: 'desc' },
+            include: this.include(),
+          }),
       this.prisma.charge.count({ where }),
       this.getCheckoutBaseUrl(),
     ]);
 
     return {
-      data: data.map((charge) => this.decorate(charge, baseUrl)),
+      data: data.map((charge) => {
+        const decorated = this.decorate(charge, baseUrl);
+        if (!compact) return decorated;
+        // O último pagamento já é exposto em latestPayment; não repetir o array.
+        const { payments: _payments, ...rest } = decorated;
+        return rest;
+      }),
       total,
       page,
       limit,
@@ -1035,6 +1050,18 @@ export class ChargesService {
     };
   }
 
+  /** Igual a include(), mas sem os campos pesados de Pix do último pagamento. */
+  private compactListInclude() {
+    return {
+      ...this.include(),
+      payments: {
+        orderBy: { createdAt: 'desc' },
+        take: 1,
+        omit: { pixQrCode: true, pixCopyPaste: true },
+      },
+    } satisfies Prisma.ChargeInclude;
+  }
+
   private decorate(charge: any, baseUrl: string) {
     let mainAccountValue: Prisma.Decimal;
     const audited = charge.splits.some(
@@ -1120,8 +1147,19 @@ export class ChargesService {
   }
 
   private async acquireLock(tx: Prisma.TransactionClient, key: string) {
+    // pg_advisory_xact_lock() retorna o tipo PostgreSQL "void"; selecionado
+    // diretamente, o Prisma falha ao desserializar a coluna (P2010) e o
+    // cancelamento terminava em HTTP 500. Mesmo padrão já usado no checkout
+    // público: o CTE materializado executa o lock e devolve um inteiro.
+    // O lock continua transaction-scoped e com a mesma chave.
     await tx.$queryRaw(
-      Prisma.sql`SELECT pg_advisory_xact_lock(hashtextextended(${key}, 0))`,
+      Prisma.sql`
+        WITH acquired_lock AS MATERIALIZED (
+          SELECT pg_advisory_xact_lock(hashtextextended(${key}, 0))
+        )
+        SELECT 1 AS locked
+        FROM acquired_lock
+      `,
     );
   }
 

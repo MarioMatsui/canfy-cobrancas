@@ -30,9 +30,10 @@ export function NavigationProvider({ children }: { children: ReactNode }) {
     if (pathname !== lastPathRef.current) {
       lastPathRef.current = pathname;
       // pathname changed -> the new page mounted. Hold the flag briefly so
-      // react-query has time to register its first fetch and keep the overlay
-      // visible without flicker.
-      const t = setTimeout(() => setIsNavigating(false), 150);
+      // react-query has time to register its first fetch (if the page has no
+      // cached data) and the overlay does not flicker. Pages already in cache
+      // render immediately and never reach the overlay delay.
+      const t = setTimeout(() => setIsNavigating(false), 50);
       if (safetyTimeoutRef.current) {
         clearTimeout(safetyTimeoutRef.current);
         safetyTimeoutRef.current = null;

@@ -221,7 +221,9 @@ export class ProductsService {
   }
 
   async getUsdBrlQuote() {
-    const quote = await this.exchangeRates.getUsdBrlQuote();
+    // Endpoint de exibição do painel (formulário de produto): usa a cotação de
+    // exibição, renovada a cada 30s. A criação de cobrança cota ao vivo.
+    const quote = await this.exchangeRates.getDisplayUsdBrlQuote();
     return {
       pair: quote.pair,
       rate: quote.rate.toString(),

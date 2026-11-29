@@ -90,22 +90,31 @@ describe('Legacy professional regularization',()=>{
 
 describe('MsgDesk scoped doctor detail contract',()=>{
   it('retains the paired tenant ID for secure login creation without revealing financial secrets',async()=>{
-    const service=new DoctorsService({} as never);
-    jest.spyOn(service,'detail').mockResolvedValue({
-      id:'doc',fullName:'Dra. Teste',cpfNormalized:cpf,financialStatus:'VERIFIED',
+    // detailForIntegration consulta o banco diretamente com uma projeção restrita
+    // ao tenant (doctors.service.ts); o mock reproduz o retorno dessa consulta.
+    const findFirst=jest.fn().mockResolvedValue({
+      id:'doc',fullName:'Dra. Teste',cpfNormalized:cpf,
       msgdeskOrganizationId:'org-one',msgdeskAuthUserId:null,
-      registrationStatus:'VERIFIED',provisioningStatus:'AWAITING_MSGDESK',accessActive:false,
+      registrationStatus:'VERIFIED',provisioningStatus:'AWAITING_MSGDESK',accessActive:false,enabled:true,
       email:'doctor@example.com',mobilePhone:null,
       licenses:[{crmNormalized:'12345',state:'SP',verificationStatus:'VERIFIED'}],
       createdAt:new Date(),updatedAt:new Date(),
-      financialLinks:[{subaccount:{walletId:'secret-wallet',asaasId:'secret-account'}}],
-    } as never);
+      financialLinks:[{active:true,status:'VERIFIED',subaccount:{
+        active:true,deletedAt:null,walletId:'secret-wallet',asaasId:'secret-account',
+        asaasGeneralStatus:'APPROVED',asaasStatusCheckedAt:null,
+      }}],
+    });
+    const service=new DoctorsService({doctor:{findFirst}} as never);
     const result=await service.detailForIntegration('doc','org-one');
+    expect(findFirst.mock.calls[0][0].where).toEqual({id:'doc',msgdeskOrganizationId:'org-one'});
     expect(result.msgdeskOrganizationId).toBe('org-one');
+    expect(result.msgdeskAuthUserId).toBeNull();
     expect(result.financialStatus).toBe('VERIFIED');
     expect(result.licenses[0].verificationStatus).toBe('VERIFIED');
     expect(result).not.toHaveProperty('cpfNormalized');
     expect(result).not.toHaveProperty('financialLinks');
+    expect(JSON.stringify(result)).not.toContain('secret-wallet');
+    expect(JSON.stringify(result)).not.toContain('secret-account');
   });
 });
 

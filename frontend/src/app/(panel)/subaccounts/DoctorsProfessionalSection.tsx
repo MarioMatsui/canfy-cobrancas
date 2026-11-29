@@ -1,8 +1,10 @@
 'use client';
 import React, {useState,useRef} from 'react';
 import Link from 'next/link';
-import {useQuery,useQueryClient} from '@tanstack/react-query';
+import {keepPreviousData,useQuery,useQueryClient} from '@tanstack/react-query';
 import api from '@/lib/api';
+import {invalidateDoctorData} from '@/lib/query-keys';
+import {useDebouncedValue} from '@/lib/use-debounced-value';
 import toast from 'react-hot-toast';
 import {Stethoscope,Plus} from 'lucide-react';
 
@@ -39,6 +41,7 @@ export default function DoctorsProfessionalSection({initiallyExpanded=false}:{in
  const financialReviewKey=useRef<string|null>(null);
  const [financialEvidence,setFinancialEvidence]=useState('');
  const [search,setSearch]=useState(''),[page,setPage]=useState(1),[expanded,setExpanded]=useState(initiallyExpanded);
+ const debouncedSearch=useDebouncedValue(search);
  const [detailId,setDetailId]=useState<string|null>(null),[edit,setEdit]=useState(false),[working,setWorking]=useState(false);
  const [form,setForm]=useState<Record<string,string>>({...blank,country:'BR'});
  const [walletToLink,setWalletToLink]=useState(''),[showLegacy,setShowLegacy]=useState(true),[legacyPage,setLegacyPage]=useState(1);
@@ -49,13 +52,14 @@ export default function DoctorsProfessionalSection({initiallyExpanded=false}:{in
  const pairedIntegrations=(medicalIntegrations.data||[]).filter(i=>i.status==='ACTIVE'&&i.doctorOrganizationId&&i.scopes.includes('doctors:admin:read')&&i.scopes.includes('doctors:admin:write'));
 
  const [reviewReference,setReviewReference]=useState(''),[reviewLicenseId,setReviewLicenseId]=useState('');
- const result=useQuery<Result>({queryKey:['professional-doctors',page,search,statusFilter,enabledFilter],queryFn:()=>api.get('/doctors',{params:{page,limit:20,search,registrationStatus:statusFilter||undefined,enabled:enabledFilter||undefined}}).then(r=>r.data),enabled:expanded});
+ const result=useQuery<Result>({queryKey:['professional-doctors',page,debouncedSearch,statusFilter,enabledFilter],queryFn:()=>api.get('/doctors',{params:{page,limit:20,search:debouncedSearch,registrationStatus:statusFilter||undefined,enabled:enabledFilter||undefined}}).then(r=>r.data),enabled:expanded,placeholderData:keepPreviousData});
  const selected=useQuery<Doctor>({queryKey:['professional-doctor',detailId],queryFn:()=>api.get('/doctors/'+detailId).then(r=>r.data),enabled:!!detailId});
  const legacy=useQuery<{data:{subaccountId:string;name:string;classification:string;active:boolean;softDeleted:boolean;reviewRequired:boolean;financialIdentifierVerified:boolean}[];pagination:{page:number;limit:number;total:number;totalPages:number}}>({
-  queryKey:['doctor-legacy-candidates',legacyPage,search],queryFn:()=>api.get('/doctors/legacy-candidates',{params:{page:legacyPage,limit:20,search:search||undefined}}).then(r=>r.data),
-  enabled:expanded&&showLegacy,
+  queryKey:['doctor-legacy-candidates',legacyPage,debouncedSearch],queryFn:()=>api.get('/doctors/legacy-candidates',{params:{page:legacyPage,limit:20,search:debouncedSearch||undefined}}).then(r=>r.data),
+  enabled:expanded&&showLegacy,placeholderData:keepPreviousData,
  });
- function refresh(){void qc.invalidateQueries({queryKey:['professional-doctors']});void qc.invalidateQueries({queryKey:['doctor-legacy-candidates']});if(detailId)void qc.invalidateQueries({queryKey:['professional-doctor',detailId]});}
+ // Ações de cadastro/vínculo podem alterar médicos e subcontas: invalida ambas as famílias.
+ function refresh(){void invalidateDoctorData(qc);}
  
  function editDoctor(){const d=selected.data;if(!d)return;setEdit(true);setForm(Object.fromEntries(fields.map(([k])=>[k,String(d[k as keyof Doctor]??'')])));}
  async function submit(e:React.FormEvent){

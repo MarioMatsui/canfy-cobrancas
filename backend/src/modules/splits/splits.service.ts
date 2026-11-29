@@ -1,6 +1,7 @@
 import { Injectable, NotFoundException } from '@nestjs/common';
 import { Prisma } from '@prisma/client';
 import { PrismaService } from '../../common/prisma/prisma.service';
+import { sumSplitResultsByReceiver } from './split-revenue';
 
 @Injectable()
 export class SplitsService {
@@ -112,22 +113,21 @@ export class SplitsService {
         id: true,
         name: true,
         type: true,
-        splitResults: {
-          select: { value: true, status: true },
-        },
       },
     });
+
+    // Soma no banco em vez de carregar todas as linhas de split_results.
+    const totals = await sumSplitResultsByReceiver(
+      this.prisma,
+      subaccounts.map((sub) => sub.id),
+    );
 
     return subaccounts.map((sub) => ({
       id: sub.id,
       name: sub.name,
       type: sub.type,
-      totalReceived: sub.splitResults
-        .filter((result) => result.status === 'COMPLETED')
-        .reduce((sum, result) => sum + Number(result.value), 0),
-      totalPending: sub.splitResults
-        .filter((result) => result.status === 'PENDING')
-        .reduce((sum, result) => sum + Number(result.value), 0),
+      totalReceived: totals.get(sub.id)?.completed ?? 0,
+      totalPending: totals.get(sub.id)?.pending ?? 0,
     }));
   }
 }

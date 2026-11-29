@@ -6,6 +6,8 @@ import {useRouter} from 'next/navigation';
 import {ArrowLeft, ArrowRight, CheckCircle2, CircleAlert, Stethoscope, Wallet, ShieldCheck} from 'lucide-react';
 import toast from 'react-hot-toast';
 import api from '@/lib/api';
+import {useQueryClient} from '@tanstack/react-query';
+import {invalidateDoctorData} from '@/lib/query-keys';
 
 type Mode = 'CREATE'|'LINK';
 type FormValues = {
@@ -56,6 +58,7 @@ const labelClass='block text-sm font-medium text-slate-700 mb-1.5';
 
 export default function NewMedicalSubaccountPage(){
   const router=useRouter();
+  const queryClient=useQueryClient();
   const key=useRef<string|null>(null);
   const [form,setForm]=useState<FormValues>(initial);
   const [mode,setMode]=useState<Mode>('CREATE');
@@ -218,6 +221,8 @@ export default function NewMedicalSubaccountPage(){
     try{
       const r=await api.post('/doctors/onboard',payload,{headers:{'Idempotency-Key':key.current}});
       setResult(r.data);setStep(4);toast.success('Cadastro unificado registrado');
+      // listas de médicos/subcontas em cache passam a refletir o novo cadastro
+      void invalidateDoctorData(queryClient);
       window.scrollTo({top:0,behavior:'smooth'});
     }catch(e){
       const msg=errorMessage(e);setError(msg);toast.error('Operação não concluída; confira o estado antes de repetir');

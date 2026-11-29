@@ -29,7 +29,10 @@ export class AuthController {
   @UseGuards(JwtAuthGuard)
   @ApiBearerAuth()
   @ApiOperation({ summary: 'Dados do usuário logado' })
-  getMe(@Request() req: { user: { id: string } }) {
-    return this.authService.validateUser(req.user.id);
+  getMe(@Request() req: { user: { id: string; email: string; name: string; role: string } }) {
+    // JwtStrategy.validate() ja carregou o usuario do banco nesta mesma requisicao
+    // (via AuthService.validateUser, com a mesma projecao) e rejeita com 401 se ele
+    // nao existir. Reutilizar evita uma segunda consulta identica.
+    return req.user;
   }
 }

@@ -80,6 +80,12 @@ describe('ChargesService cancel', () => {
     await service.cancel('charge-1');
 
     expect(tx.$queryRaw).toHaveBeenCalled();
+    // O lock não pode selecionar a coluna "void" diretamente (Prisma P2010):
+    // usa o mesmo CTE materializado do checkout público.
+    const lockSql = (tx.$queryRaw.mock.calls[0][0] as { strings: string[] }).strings.join('?');
+    expect(lockSql).toContain('WITH acquired_lock AS MATERIALIZED');
+    expect(lockSql).toContain('pg_advisory_xact_lock(hashtextextended(?, 0))');
+    expect(lockSql).toMatch(/SELECT 1 AS locked\s+FROM acquired_lock/);
     expect(asaas.get).toHaveBeenCalledWith('/payments/pay_1');
     expect(asaas.delete).toHaveBeenCalledWith('/payments/pay_1');
     expect(tx.payment.update).toHaveBeenCalledWith({

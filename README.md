@@ -235,9 +235,9 @@ npx nest build
 # 5. Configurar e buildar frontend
 cd ../frontend
 cp .env.example .env.local
-# Edite o .env.local
+# Edite o .env.local — NEXT_PUBLIC_API_URL=/api (o valor é fixado no build)
 npm install
-npx next build
+npm run build        # next build + prepara o servidor standalone
 
 # 6. Iniciar com PM2
 cd ..
@@ -246,11 +246,21 @@ pm2 save
 pm2 startup   # gera comando para iniciar no boot — execute o comando que aparecer
 ```
 
-> **Atenção:** o `ecosystem.config.js` atual sobe os processos com `npm run start:dev` (backend) e
-> `next dev` (frontend) — ou seja, roda em **modo desenvolvimento**, e não usa os builds gerados
-> nos passos 4 e 5. Funciona, mas sem as otimizações de produção. Para usar de fato o build,
-> troque os `args` do `ecosystem.config.js` para `start:prod` (backend, via `node dist/main`) e
-> `next start -p 3002` (frontend).
+> **Builds de produção:** o `ecosystem.config.js` executa os builds gerados nos passos 4 e 5 —
+> backend com `npm run start:prod` (`dist/`) e frontend com `npm run start:standalone` (servidor
+> standalone do Next na porta 3002). Por isso, **todo deploy precisa rodar os builds antes do
+> `pm2 reload`** (ver "Atualizar para nova versão"). Antes, o painel rodava com `next dev`
+> (compilação sob demanda e bundle de desenvolvimento) e o backend com `nest start --watch`.
+>
+> O backend continua com `NODE_ENV=development` no PM2 porque, em `production`, o CORS deixa de
+> aceitar origens `*.trycloudflare.com` (túnel temporário atual) e o Swagger é desativado. Quando o
+> painel estiver no domínio definitivo, configure `FRONTEND_URL` com esse domínio e troque para
+> `NODE_ENV=production` — isso também retira o Swagger (`/api/docs`) do ar em produção.
+>
+> **Rate limit atrás de proxy:** o backend resolve o IP real do cliente a partir de
+> `X-Forwarded-For` enviado por proxies locais (cloudflared, rewrite do Next, nginx). O padrão
+> confia apenas em endereços de loopback e de redes privadas; ajuste com `TRUST_PROXY`
+> (`false`, número de saltos ou lista de endereços) se a topologia for diferente.
 
 ### Opção B — Docker Compose
 
@@ -282,17 +292,27 @@ git pull origin main
 
 # Backend
 cd backend
-npm install
+npm ci
 npx prisma migrate deploy
-npx nest build
-pm2 restart mario-backend
+npx prisma generate
+npm run build
+pm2 reload mario-backend
 
-# Frontend
+# Frontend (NEXT_PUBLIC_API_URL é lido do .env.local no momento do build)
 cd ../frontend
-npm install
-npx next build
-pm2 restart mario-frontend
+npm ci
+npm run build
+pm2 reload mario-frontend
+
+# Checkout
+cd ../checkout
+npm ci
+npm run build
+pm2 reload mario-checkout
 ```
+
+> Na primeira vez após esta mudança, recarregue a configuração do PM2 para que os novos
+> comandos passem a valer: `pm2 delete mario-backend mario-frontend && pm2 start ecosystem.config.js && pm2 save`.
 
 ---
 
@@ -366,7 +386,7 @@ NEXT_PUBLIC_API_URL=https://cobranca.canfy.com.br/api
 E rebuilde:
 
 ```bash
-cd frontend && npx next build && pm2 restart mario-frontend
+cd frontend && npm run build && pm2 reload mario-frontend
 ```
 
 ### 6. Pare o túnel temporário (opcional):

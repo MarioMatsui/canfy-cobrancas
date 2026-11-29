@@ -1,15 +1,34 @@
 'use client';
 
 import { useEffect, useState } from 'react';
-import { useIsFetching, useIsMutating } from '@tanstack/react-query';
+import { useIsFetching, useIsMutating, useQueryClient } from '@tanstack/react-query';
 import { Loader2 } from 'lucide-react';
 import { useNavigation } from '@/contexts/navigation';
 
+// Atraso antes de exibir o overlay: navegações para telas já em cache e
+// respostas rápidas não chegam a cobrir a tela.
+const SHOW_DELAY_MS = 200;
+
 export function GlobalLoadingOverlay() {
-  const fetching = useIsFetching();
+  const queryClient = useQueryClient();
+  // Só bloqueia a tela quando há uma carga SEM nenhum dado para exibir.
+  // Revalidações em segundo plano (troca de aba, dados antigos sendo
+  // atualizados, troca de página/filtro exibindo os resultados anteriores)
+  // acontecem sem overlay — antes, qualquer revalidação cobria a tela inteira.
+  const initialFetching = useIsFetching({
+    predicate: (query) => {
+      if (query.state.data !== undefined) return false;
+      const family = query.queryKey[0];
+      // Lista paginada/filtrada que já tem resultados de outra página/filtro
+      // em tela (placeholderData) não bloqueia.
+      return !queryClient
+        .getQueriesData({ queryKey: [family] })
+        .some(([, data]) => data !== undefined);
+    },
+  });
   const mutating = useIsMutating();
   const { isNavigating } = useNavigation();
-  const busy = isNavigating || fetching + mutating > 0;
+  const busy = isNavigating || initialFetching + mutating > 0;
   const [show, setShow] = useState(false);
 
   useEffect(() => {
@@ -17,11 +36,9 @@ export function GlobalLoadingOverlay() {
       setShow(false);
       return;
     }
-    // navigation clicks should feel instant; data-only refetches wait a bit
-    const delay = isNavigating ? 0 : 200;
-    const t = setTimeout(() => setShow(true), delay);
+    const t = setTimeout(() => setShow(true), SHOW_DELAY_MS);
     return () => clearTimeout(t);
-  }, [busy, isNavigating]);
+  }, [busy]);
 
   if (!show) return null;
 
