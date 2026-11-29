@@ -3,13 +3,19 @@ module.exports = {
     {
       name: 'mario-backend',
       cwd: './backend',
+      // Executa o build compilado (dist/), sem o compilador TypeScript em modo
+      // watch. Requer `npm run build` em backend/ antes de `pm2 reload`.
       script: 'npm',
-      args: 'run start:dev',
+      args: 'run start:prod',
       autorestart: true,
       max_restarts: 50,
       restart_delay: 3000,
       watch: false,
       env: {
+        // Mantido como antes de propósito: com NODE_ENV=production o backend
+        // passa a recusar origens *.trycloudflare.com no CORS (túnel atual) e
+        // desativa o Swagger. Troque para 'production' somente depois de
+        // configurar FRONTEND_URL com o domínio definitivo (ver README).
         NODE_ENV: 'development',
         PORT: 3001,
       },
@@ -17,14 +23,19 @@ module.exports = {
     {
       name: 'mario-frontend',
       cwd: './frontend',
+      // Servidor de produção (standalone) do build gerado por `npm run build`
+      // em frontend/. Antes: `next dev`, que compilava as rotas sob demanda e
+      // servia o bundle de desenvolvimento (~14x mais JavaScript).
       script: 'npm',
-      args: 'run dev -- -p 3002',
+      args: 'run start:standalone',
       autorestart: true,
       max_restarts: 50,
       restart_delay: 3000,
       watch: false,
       env: {
-        NODE_ENV: 'development',
+        NODE_ENV: 'production',
+        PORT: 3002,
+        HOSTNAME: '0.0.0.0',
       },
     },
     {
