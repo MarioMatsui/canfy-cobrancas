@@ -14,7 +14,9 @@ permissions:
 
 jobs:
   quality:
-    runs-on: ubuntu-latest
+    # Fixado em 24.04: o Playwright 1.55.0 usado nos smoke tests do checkout
+    # não instala o Chromium no ubuntu-latest atual (26.04).
+    runs-on: ubuntu-24.04
     timeout-minutes: 25
     steps:
       - uses: actions/checkout@v4
