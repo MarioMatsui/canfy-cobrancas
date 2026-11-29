@@ -161,6 +161,16 @@ export class ListSubaccountsDto {
   @IsOptional()
   @IsEnum(SubaccountTypeDto)
   type?: SubaccountTypeDto;
+
+  @ApiPropertyOptional({
+    default: true,
+    description:
+      'Quando false, não atualiza o status geral no Asaas durante a listagem (retorna o último status conhecido). Padrão: true.',
+  })
+  @IsOptional()
+  @Transform(({ value }) => (value === 'false' ? false : value === 'true' ? true : value))
+  @IsBoolean()
+  includeAsaasStatus?: boolean;
 }
 
 export class LinkExistingSubaccountDto {

@@ -39,10 +39,14 @@ export class WebhooksController {
   getLogs(
     @Query('page') page?: string,
     @Query('limit') limit?: string,
+    // Opcional: 'summary' omite o payload JSON bruto de cada evento (a tela de
+    // logs não o exibe). Sem o parâmetro, a resposta completa é mantida.
+    @Query('fields') fields?: string,
   ) {
     return this.webhooksService.getLogs(
       page ? parseInt(page, 10) : 1,
       limit ? parseInt(limit, 10) : 50,
+      fields === 'summary',
     );
   }
 }

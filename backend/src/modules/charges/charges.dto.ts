@@ -1,6 +1,7 @@
 import {
   ArrayMinSize,
   IsArray,
+  IsBoolean,
   IsDateString,
   IsEmail,
   IsEnum,
@@ -14,7 +15,7 @@ import {
   ValidateNested,
 } from 'class-validator';
 import { ApiProperty, ApiPropertyOptional } from '@nestjs/swagger';
-import { Type } from 'class-transformer';
+import { Transform, Type } from 'class-transformer';
 
 export enum OrderKindDto {
   PRODUCT = 'PRODUCT',
@@ -262,4 +263,16 @@ export class ListChargesDto {
   @IsOptional()
   @IsDateString()
   dateTo?: string;
+
+  @ApiPropertyOptional({
+    default: false,
+    description:
+      'Quando true, omite dados pesados não usados na listagem: QR Code Pix (imagem base64) e copia-e-cola, ' +
+      'da cobrança e do último pagamento, e o array `payments` (o último pagamento continua em `latestPayment`). ' +
+      'Sem o parâmetro, a resposta é a completa de sempre.',
+  })
+  @IsOptional()
+  @Transform(({ value }) => (value === 'true' ? true : value === 'false' ? false : value))
+  @IsBoolean()
+  compact?: boolean;
 }

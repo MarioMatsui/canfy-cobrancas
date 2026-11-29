@@ -20,6 +20,23 @@ export class SubaccountsService {
   // para evitar consultar o Asaas a cada renderização da lista de subcontas.
   private readonly STATUS_CACHE_TTL_MS = 10 * 60 * 1000;
 
+  // Apos uma falha ao consultar o status no Asaas, aguarda este intervalo antes
+  // de tentar de novo a mesma subconta. Sem isso, contas com erro consultavam o
+  // Asaas a cada listagem. O ultimo status conhecido continua sendo exibido.
+  private readonly STATUS_FAILURE_BACKOFF_MS = 60 * 1000;
+
+  // Maximo de consultas simultaneas ao Asaas durante uma listagem (antes: uma
+  // por linha, todas em paralelo — ate 100 com limit=100). Igual ao tamanho de
+  // pagina do painel (20): a tela de subcontas nao fica mais lenta; apenas
+  // listagens grandes passam a ser escalonadas.
+  private readonly STATUS_REFRESH_CONCURRENCY = 20;
+
+  private readonly statusRefreshInFlight = new Map<
+    string,
+    Promise<{ asaasGeneralStatus: string | null; asaasStatusCheckedAt: Date } | null>
+  >();
+  private readonly statusFailureUntil = new Map<string, number>();
+
   constructor(
     private prisma: PrismaService,
     private asaas: AsaasService,
@@ -83,31 +100,69 @@ export class SubaccountsService {
       return subaccount;
     }
 
+    const failureUntil = this.statusFailureUntil.get(subaccount.id);
+    if (failureUntil !== undefined) {
+      if (Date.now() < failureUntil) return subaccount;
+      this.statusFailureUntil.delete(subaccount.id);
+    }
+
+    // Listagens simultaneas da mesma subconta compartilham uma unica consulta.
+    let pending = this.statusRefreshInFlight.get(subaccount.id);
+    if (!pending) {
+      pending = this.fetchAsaasStatus(subaccount.id, subaccount.apiKey).finally(() => {
+        this.statusRefreshInFlight.delete(subaccount.id);
+      });
+      this.statusRefreshInFlight.set(subaccount.id, pending);
+    }
+
+    const refreshed = await pending;
+    return refreshed ? { ...subaccount, ...refreshed } : subaccount;
+  }
+
+  private async fetchAsaasStatus(
+    subaccountId: string,
+    apiKey: string,
+  ): Promise<{ asaasGeneralStatus: string | null; asaasStatusCheckedAt: Date } | null> {
     try {
       const status = await this.asaas.requestWithApiKey<{ general?: string }>(
         'GET',
         '/myAccount/status',
-        subaccount.apiKey,
+        apiKey,
       );
 
       const asaasGeneralStatus = status?.general ?? null;
       const asaasStatusCheckedAt = new Date();
 
       await this.prisma.subaccount.update({
-        where: { id: subaccount.id },
+        where: { id: subaccountId },
         data: { asaasGeneralStatus, asaasStatusCheckedAt },
       });
 
-      return { ...subaccount, asaasGeneralStatus, asaasStatusCheckedAt };
+      return { asaasGeneralStatus, asaasStatusCheckedAt };
     } catch (error) {
+      this.statusFailureUntil.set(subaccountId, Date.now() + this.STATUS_FAILURE_BACKOFF_MS);
       this.logger.warn(
-        `Falha ao consultar status Asaas (myAccount/status) da subconta ${subaccount.id}: ${
+        `Falha ao consultar status Asaas (myAccount/status) da subconta ${subaccountId}: ${
           error instanceof Error ? error.message : String(error)
         }`,
       );
       // Preserva o último status conhecido em vez de propagar o erro.
-      return subaccount;
+      return null;
     }
+  }
+
+  /** Executa `fn` sobre os itens com no máximo `limit` execuções simultâneas, preservando a ordem. */
+  private async mapWithConcurrency<T, R>(items: T[], limit: number, fn: (item: T) => Promise<R>): Promise<R[]> {
+    const results = new Array<R>(items.length);
+    let next = 0;
+    const worker = async () => {
+      while (next < items.length) {
+        const index = next++;
+        results[index] = await fn(items[index]);
+      }
+    };
+    await Promise.all(Array.from({ length: Math.min(limit, items.length) }, worker));
+    return results;
   }
 
   // Calcula se a ação "Reenviar link de ativação" pode ser oferecida.
@@ -423,7 +478,7 @@ export class SubaccountsService {
   }
 
   async findAll(query: ListSubaccountsDto) {
-    const { page = 1, limit = 20, search, active, type } = query;
+    const { page = 1, limit = 20, search, active, type, includeAsaasStatus = true } = query;
     const skip = (page - 1) * limit;
 
     const where: Record<string, unknown> = { deletedAt: null };
@@ -459,9 +514,14 @@ export class SubaccountsService {
     });
     const revenueMap = new Map(splitAgg.map(a => [a.receiverSubaccountId, Number(a._sum.value || 0)]));
 
-    // Atualiza o cache de status Asaas (com TTL) de cada subconta em paralelo.
-    // refreshAsaasStatus nunca lança — uma falha isolada não derruba a listagem.
-    const withStatus = await Promise.all(data.map((s) => this.refreshAsaasStatus(s)));
+    // Atualiza o cache de status Asaas (com TTL) de cada subconta, com
+    // concorrência limitada. refreshAsaasStatus nunca lança — uma falha isolada
+    // não derruba a listagem. Consumidores que não exibem o status (ex.: seletores
+    // de fornecedor/médico) podem enviar includeAsaasStatus=false e recebem o
+    // último status conhecido, sem consultas ao Asaas.
+    const withStatus = includeAsaasStatus
+      ? await this.mapWithConcurrency(data, this.STATUS_REFRESH_CONCURRENCY, (s) => this.refreshAsaasStatus(s))
+      : data;
 
     return {
       data: withStatus.map(s => ({

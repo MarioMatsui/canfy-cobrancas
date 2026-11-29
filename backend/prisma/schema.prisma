@@ -396,6 +396,7 @@ model Charge {
   @@index([createdByUserId])
   @@index([createdByIntegrationId])
   @@index([doctorSubaccountId])
+  @@index([createdAt])
   @@unique([createdByIntegrationId, integrationIdempotencyKey], map: "charges_integration_idempotency_key")
   @@map("charges")
 }
@@ -602,6 +603,7 @@ model SplitResult {
   @@index([chargeId])
   @@index([receiverSubaccountId])
   @@index([paymentId])
+  @@index([createdAt])
   @@unique([paymentId, receiverSubaccountId])
   @@map("split_results")
 }

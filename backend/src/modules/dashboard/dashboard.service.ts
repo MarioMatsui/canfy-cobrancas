@@ -1,11 +1,13 @@
 import { Injectable } from '@nestjs/common';
 import { PrismaService } from '../../common/prisma/prisma.service';
+import { sumSplitResultsByReceiver } from '../splits/split-revenue';
 
 @Injectable()
 export class DashboardService {
   constructor(private prisma: PrismaService) {}
 
   async getOverview() {
+    // Todas as consultas sao independentes: executadas em paralelo.
     const [
       totalCharges,
       customCharges,
@@ -16,6 +18,18 @@ export class DashboardService {
       totalSubaccounts,
       totalDoctors,
       totalSuppliers,
+      // Fase de transição: os fluxos atuais de criação/sincronização ainda gravam
+      // status/value/netValue nos campos legados de Charge. Enquanto esses fluxos não
+      // forem migrados integralmente para Payment, o dashboard deve continuar lendo
+      // esses campos para não perder cobranças novas nem quebrar o histórico.
+      totalValue,
+      paidValue,
+      // Receita distribuída para médicos
+      doctorRevenue,
+      // Receita distribuída para fornecedores
+      supplierRevenue,
+      // Receita da conta principal = valor líquido (após taxas) - splits reais
+      totalSplitValue,
     ] = await Promise.all([
       this.prisma.charge.count(),
       this.prisma.charge.count({ where: { chargeType: 'CUSTOM' } }),
@@ -26,41 +40,31 @@ export class DashboardService {
       this.prisma.subaccount.count({ where: { active: true } }),
       this.prisma.subaccount.count({ where: { type: 'DOCTOR', active: true } }),
       this.prisma.subaccount.count({ where: { type: 'SUPPLIER', active: true } }),
+      this.prisma.charge.aggregate({ _sum: { value: true } }),
+      this.prisma.charge.aggregate({
+        where: { status: { in: ['CONFIRMED', 'RECEIVED'] } },
+        _sum: { value: true, netValue: true },
+      }),
+      this.prisma.splitResult.aggregate({
+        where: {
+          status: 'COMPLETED',
+          receiver: { type: 'DOCTOR' },
+        },
+        _sum: { value: true },
+      }),
+      this.prisma.splitResult.aggregate({
+        where: {
+          status: 'COMPLETED',
+          receiver: { type: 'SUPPLIER' },
+        },
+        _sum: { value: true },
+      }),
+      this.prisma.splitResult.aggregate({
+        where: { status: 'COMPLETED' },
+        _sum: { value: true },
+      }),
     ]);
 
-    // Fase de transição: os fluxos atuais de criação/sincronização ainda gravam
-    // status/value/netValue nos campos legados de Charge. Enquanto esses fluxos não
-    // forem migrados integralmente para Payment, o dashboard deve continuar lendo
-    // esses campos para não perder cobranças novas nem quebrar o histórico.
-    const totalValue = await this.prisma.charge.aggregate({ _sum: { value: true } });
-    const paidValue = await this.prisma.charge.aggregate({
-      where: { status: { in: ['CONFIRMED', 'RECEIVED'] } },
-      _sum: { value: true, netValue: true },
-    });
-
-    // Receita distribuída para médicos
-    const doctorRevenue = await this.prisma.splitResult.aggregate({
-      where: {
-        status: 'COMPLETED',
-        receiver: { type: 'DOCTOR' },
-      },
-      _sum: { value: true },
-    });
-
-    // Receita distribuída para fornecedores
-    const supplierRevenue = await this.prisma.splitResult.aggregate({
-      where: {
-        status: 'COMPLETED',
-        receiver: { type: 'SUPPLIER' },
-      },
-      _sum: { value: true },
-    });
-
-    // Receita da conta principal = valor líquido (após taxas) - splits reais
-    const totalSplitValue = await this.prisma.splitResult.aggregate({
-      where: { status: 'COMPLETED' },
-      _sum: { value: true },
-    });
     // Usa netValue (descontando taxas Asaas) se disponível, senão usa value bruto
     const paidNetValue = Number(paidValue._sum.netValue || paidValue._sum.value || 0);
     const mainAccountRevenue = paidNetValue - Number(totalSplitValue._sum.value || 0);
@@ -102,12 +106,16 @@ export class DashboardService {
         type: true,
         balance: true,
         createdAt: true,
-        splitResults: {
-          select: { value: true, status: true, createdAt: true },
-        },
         _count: { select: { chargeSplits: true } },
       },
     });
+
+    // Antes, todas as linhas de split_results de cada subconta eram carregadas e
+    // somadas em memória. A soma agora é feita no banco (mesmo filtro por status).
+    const totals = await sumSplitResultsByReceiver(
+      this.prisma,
+      subaccounts.map((sub) => sub.id),
+    );
 
     return subaccounts.map((sub) => ({
       id: sub.id,
@@ -116,12 +124,8 @@ export class DashboardService {
       balance: sub.balance,
       createdAt: sub.createdAt,
       totalCharges: sub._count.chargeSplits,
-      totalReceived: sub.splitResults
-        .filter((r) => r.status === 'COMPLETED')
-        .reduce((sum, r) => sum + Number(r.value), 0),
-      totalPending: sub.splitResults
-        .filter((r) => r.status === 'PENDING')
-        .reduce((sum, r) => sum + Number(r.value), 0),
+      totalReceived: totals.get(sub.id)?.completed ?? 0,
+      totalPending: totals.get(sub.id)?.pending ?? 0,
     }));
   }
 

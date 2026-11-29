@@ -308,7 +308,7 @@ export class ChargesService {
   }
 
   async findAll(query: ListChargesDto) {
-    const { page = 1, limit = 20, status, orderStatus, orderKind, dateFrom, dateTo, search } = query;
+    const { page = 1, limit = 20, status, orderStatus, orderKind, dateFrom, dateTo, search, compact = false } = query;
     const where: Prisma.ChargeWhereInput = {};
 
     if (status) where.status = status;
@@ -328,19 +328,34 @@ export class ChargesService {
     }
 
     const [data, total, baseUrl] = await Promise.all([
-      this.prisma.charge.findMany({
-        where,
-        skip: (page - 1) * limit,
-        take: limit,
-        orderBy: { createdAt: 'desc' },
-        include: this.include(),
-      }),
+      compact
+        ? this.prisma.charge.findMany({
+            where,
+            skip: (page - 1) * limit,
+            take: limit,
+            orderBy: { createdAt: 'desc' },
+            omit: { pixQrCode: true, pixCopiaECola: true },
+            include: this.compactListInclude(),
+          })
+        : this.prisma.charge.findMany({
+            where,
+            skip: (page - 1) * limit,
+            take: limit,
+            orderBy: { createdAt: 'desc' },
+            include: this.include(),
+          }),
       this.prisma.charge.count({ where }),
       this.getCheckoutBaseUrl(),
     ]);
 
     return {
-      data: data.map((charge) => this.decorate(charge, baseUrl)),
+      data: data.map((charge) => {
+        const decorated = this.decorate(charge, baseUrl);
+        if (!compact) return decorated;
+        // O último pagamento já é exposto em latestPayment; não repetir o array.
+        const { payments: _payments, ...rest } = decorated;
+        return rest;
+      }),
       total,
       page,
       limit,
@@ -1033,6 +1048,18 @@ export class ChargesService {
       payments: { orderBy: { createdAt: 'desc' }, take: 1 },
       doctor: { select: { id: true, name: true, type: true } },
     };
+  }
+
+  /** Igual a include(), mas sem os campos pesados de Pix do último pagamento. */
+  private compactListInclude() {
+    return {
+      ...this.include(),
+      payments: {
+        orderBy: { createdAt: 'desc' },
+        take: 1,
+        omit: { pixQrCode: true, pixCopyPaste: true },
+      },
+    } satisfies Prisma.ChargeInclude;
   }
 
   private decorate(charge: any, baseUrl: string) {

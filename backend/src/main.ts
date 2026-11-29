@@ -1,9 +1,11 @@
 import { NestFactory } from '@nestjs/core';
+import { NestExpressApplication } from '@nestjs/platform-express';
 import { ValidationPipe } from '@nestjs/common';
 import { SwaggerModule, DocumentBuilder } from '@nestjs/swagger';
 import helmet from 'helmet';
 import { config } from 'dotenv';
 import { AppModule } from './app.module';
+import { resolveTrustProxy } from './common/http/trust-proxy';
 
 config(); // Load .env before anything else
 
@@ -19,7 +21,9 @@ function readOrigins(name: string): string[] {
 }
 
 async function bootstrap() {
-  const app = await NestFactory.create(AppModule);
+  const app = await NestFactory.create<NestExpressApplication>(AppModule);
+
+  app.set('trust proxy', resolveTrustProxy(process.env.TRUST_PROXY));
 
   app.use(helmet());
   app.setGlobalPrefix('api');
