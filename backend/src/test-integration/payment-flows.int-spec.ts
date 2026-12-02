@@ -95,6 +95,22 @@ describe('Webhooks: cenários preservados', () => {
     expect(stored.paidAt).not.toBeNull();
   });
 
+  it('também promove a Charge para PAID quando o cartão é confirmado', async () => {
+    const { charge } = await paidSale();
+    const card = await createPayment(prisma, charge.id, { providerPaymentId: 'pay_card_only', billingType: 'CREDIT_CARD' });
+    const asaas = new FakeAsaas().on('GET', '/payments/pay_card_only', {
+      id: 'pay_card_only', status: 'CONFIRMED', billingType: 'CREDIT_CARD', netValue: 105,
+    });
+    asaas.on('DELETE', /.*/, { deleted: true });
+    const { processor } = makeProcessor(asaas);
+    const log = await deliver(processor, 'PAYMENT_CONFIRMED', {
+      id: 'pay_card_only', status: 'CONFIRMED', billingType: 'CREDIT_CARD',
+    });
+
+    expect(log.status).toBe('PROCESSED');
+    expect(await stateOf(card.id)).toMatchObject({ payment: 'CONFIRMED', order: 'PAID' });
+  });
+
   it('cancela no Asaas o outro método pendente quando um pagamento é confirmado', async () => {
     const { charge, payment } = await paidSale();
     const card = await createPayment(prisma, charge.id, { providerPaymentId: 'pay_card', billingType: 'CREDIT_CARD' });
