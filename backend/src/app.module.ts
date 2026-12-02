@@ -20,6 +20,7 @@ import { PublicCheckoutModule } from './modules/public-checkout/public-checkout.
 import { IntegrationsModule } from './modules/integrations/integrations.module';
 import { HealthController } from './health.controller';
 import { DoctorsModule } from './modules/doctors/doctors.module';
+import { OpsModule } from './modules/ops/ops.module';
 
 @Module({
   controllers: [HealthController],
@@ -54,6 +55,7 @@ import { DoctorsModule } from './modules/doctors/doctors.module';
     WebhooksModule,
     SyncModule,
     DashboardModule,
+    OpsModule,
   ],
   providers: [
     { provide: APP_GUARD, useClass: ThrottlerGuard },

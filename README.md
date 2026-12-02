@@ -183,8 +183,9 @@ JWT_EXPIRES_IN=7d
 # Obrigatorio: 32-255 caracteres, sem espacos e diferente da ASAAS_API_KEY.
 WEBHOOK_SECRET=token-aleatorio-seguro-com-pelo-menos-32-caracteres
 
-# Provisionamento idempotente do webhook na inicializacao do backend.
-ASAAS_WEBHOOK_AUTO_CONFIGURE=true
+# Webhook no Asaas: verify (padrao) apenas consulta e alerta; true tambem corrige
+# divergencias (nunca reativa fila interrompida); false desativa. Ver docs/operacao-asaas.md.
+ASAAS_WEBHOOK_AUTO_CONFIGURE=verify
 # Opcional: se omitido, a URL e derivada de FRONTEND_URL.
 # ASAAS_WEBHOOK_URL=https://cobranca.canfy.com.br/api/webhooks/asaas
 # Opcional: usado somente se a conta Asaas nao fornecer e-mail comercial.
@@ -270,6 +271,9 @@ cp .env.production.example .env.production
 ./deploy.sh
 ```
 
+> O `deploy.sh` sobe a stack Docker completa e se recusa a rodar quando o `mario-backend` está no
+> PM2 (arquitetura atual). Para forçar: `./deploy.sh --full-docker`.
+
 ---
 
 ## Operação no servidor (PM2)
@@ -286,9 +290,20 @@ pm2 monit                        # Monitor em tempo real
 
 ### Atualizar para nova versão
 
+Na arquitetura atual (PM2 + Redis no Docker), use o script, que preserva o Redis em
+`127.0.0.1:6381`, faz backup antes das migrations e valida `/api/health/ready`:
+
 ```bash
 cd /caminho/do/projeto
-git pull origin main
+scripts/deploy-pm2.sh
+```
+
+Detalhes, verificação pós-deploy e rollback: [docs/operacao-asaas.md](docs/operacao-asaas.md).
+Procedimento manual equivalente (sem o ajuste do Redis):
+
+```bash
+cd /caminho/do/projeto
+git pull --ff-only
 
 # Backend
 cd backend
@@ -408,25 +423,25 @@ POST https://cobranca.canfy.com.br/api/webhooks/asaas
 
 ### Configurar no Asaas:
 
-Em produção, o backend faz o provisionamento de forma idempotente ao iniciar: lista os Webhooks da
-conta, cria o Webhook da CanFy se ele não existir ou atualiza o existente, reativa uma fila
-interrompida, aplica o `WEBHOOK_SECRET` e mantém somente os eventos que o processador conhece.
-A configuração também é reconciliada automaticamente a cada hora, portanto uma indisponibilidade
-temporária do Asaas no boot não exige reiniciar o backend para recuperar o webhook.
+Com `ASAAS_WEBHOOK_AUTO_CONFIGURE=verify` (padrão), o backend consulta o webhook da conta a cada
+15 minutos, sem alterá-lo, e registra alertas se a fila estiver interrompida, houver penalizações,
+a URL/HTTPS/token divergir ou faltarem eventos. Com `true`, além disso cria ou corrige o webhook
+somente quando há diferença real — exige HTTPS na API de produção, une eventos sem remover os
+manuais e **nunca** reativa uma fila interrompida (isso é feito no painel do Asaas depois de
+corrigida a causa). Com `false`, nada é consultado.
 
-Para isso:
+Requisitos:
 
-1. mantenha `ASAAS_WEBHOOK_AUTO_CONFIGURE=true`;
-2. use um `WEBHOOK_SECRET` exclusivo de 32 a 255 caracteres, sem espaços e diferente da API key;
-3. deixe `FRONTEND_URL=https://cobranca.canfy.com.br` ou informe
+1. use um `WEBHOOK_SECRET` exclusivo de 32 a 255 caracteres, sem espaços e diferente da API key;
+2. deixe `FRONTEND_URL=https://cobranca.canfy.com.br` ou informe
    `ASAAS_WEBHOOK_URL=https://cobranca.canfy.com.br/api/webhooks/asaas`;
-4. se a conta não retornar e-mail comercial, informe `ASAAS_WEBHOOK_EMAIL`.
+3. para criar o webhook automaticamente (modo `true`), se a conta não retornar e-mail comercial,
+   informe `ASAAS_WEBHOOK_EMAIL`.
 
-Se o provisionamento automático estiver desativado, a configuração manual continua possível no
-painel Asaas usando a URL acima e o mesmo `WEBHOOK_SECRET`.
-
-O endpoint persiste o evento, devolve **HTTP 200** explicitamente e delega o processamento para a
-fila Bull/Redis. O `providerEventId` impede processamento duplicado do mesmo evento.
+O endpoint valida o token, **grava o evento no Postgres** e só então devolve **HTTP 200**; o
+processamento é assíncrono (Bull/Redis). Se o Redis estiver fora, o evento fica no banco e é
+processado quando ele voltar. O `providerEventId` impede processamento duplicado do mesmo evento.
+Detalhes, alertas e conciliação: [docs/operacao-asaas.md](docs/operacao-asaas.md).
 
 ### Eventos processados:
 
@@ -434,6 +449,8 @@ fila Bull/Redis. O `providerEventId` impede processamento duplicado do mesmo eve
 - `PAYMENT_RECEIVED` — valor disponível na conta
 - `PAYMENT_OVERDUE` — cobrança vencida
 - `PAYMENT_REFUNDED` / `PAYMENT_CHARGEBACK` — pagamento estornado
+- `PAYMENT_SPLIT_DONE` / `PAYMENT_SPLIT_CANCELLED` / `PAYMENT_SPLIT_DIVERGENCE_BLOCK(_FINISHED)` —
+  liquidação, cancelamento e bloqueio de repasses
 
 Outros eventos são aceitos e logados, mas não alteram o status da cobrança.
 

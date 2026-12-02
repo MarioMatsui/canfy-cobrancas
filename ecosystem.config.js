@@ -8,6 +8,8 @@ module.exports = {
       script: 'npm',
       args: 'run start:prod',
       autorestart: true,
+      // Tempo para o encerramento gracioso (conclui o webhook em processamento).
+      kill_timeout: 15000,
       max_restarts: 50,
       restart_delay: 3000,
       watch: false,

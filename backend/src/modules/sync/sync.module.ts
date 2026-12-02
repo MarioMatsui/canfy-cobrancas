@@ -3,5 +3,6 @@ import { SyncService } from './sync.service';
 
 @Module({
   providers: [SyncService],
+  exports: [SyncService],
 })
 export class SyncModule {}

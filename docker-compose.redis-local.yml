@@ -1,0 +1,28 @@
+# Redis da arquitetura híbrida atual (backend/frontend/checkout no PM2 do
+# host). Arquivo autocontido: não depende das variáveis do
+# docker-compose.prod.yml e não sobe nenhum outro serviço.
+#
+# Publica o Redis SOMENTE no loopback do host, na porta usada pelo backend
+# (REDIS_PORT=6381 em backend/.env). O contêiner e o volume de dados são os
+# mesmos já usados em produção (asaas_split_redis / <projeto>_redis_data):
+# o scripts/deploy-pm2.sh executa com o mesmo nome de projeto do contêiner
+# existente, então nenhum dado é apagado nem duplicado.
+#
+#   docker compose -p <projeto> -f docker-compose.redis-local.yml up -d redis
+services:
+  redis:
+    image: redis:7-alpine
+    container_name: asaas_split_redis
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:6381:6379"
+    volumes:
+      - redis_data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+volumes:
+  redis_data:

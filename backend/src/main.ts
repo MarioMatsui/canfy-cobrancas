@@ -23,6 +23,11 @@ function readOrigins(name: string): string[] {
 async function bootstrap() {
   const app = await NestFactory.create<NestExpressApplication>(AppModule);
 
+  // Encerramento gracioso (SIGINT/SIGTERM do PM2): conclui o job de webhook
+  // em andamento e fecha conexões. Eventos não concluídos permanecem no banco
+  // e são retomados pelo relay.
+  app.enableShutdownHooks();
+
   app.set('trust proxy', resolveTrustProxy(process.env.TRUST_PROXY));
 
   app.use(helmet());
