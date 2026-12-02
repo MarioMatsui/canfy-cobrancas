@@ -501,6 +501,25 @@ export class WebhooksProcessor {
       const providerSplits = Array.isArray(details.split)
         ? details.split
         : Array.isArray(payment.split) ? payment.split : undefined;
+      if (legacyCharge.asaasId !== payment.id) {
+        // Link reutilizável legado: vários pagamentos compartilham a mesma
+        // Charge e os repasses legados não têm paymentId. Como antes, só o
+        // primeiro pagamento gera repasses; um pagamento posterior nunca
+        // sobrescreve os registros de outro (só atualiza se os ids de split
+        // do Asaas comprovarem que é o mesmo pagamento).
+        const existingRows = await tx.splitResult.findMany({
+          where: { chargeId: legacyCharge.id, paymentId: null },
+          select: { providerSplitId: true },
+        });
+        if (existingRows.length > 0) {
+          const knownIds = new Set(
+            existingRows.map((row) => row.providerSplitId).filter((id): id is string => Boolean(id)),
+          );
+          const samePayment =
+            providerSplits !== undefined && providerSplits.some((row) => row.id && knownIds.has(row.id));
+          if (!samePayment) return;
+        }
+      }
       const result = await writeSplitResults(tx, {
         chargeId: legacyCharge.id,
         paymentId: null,

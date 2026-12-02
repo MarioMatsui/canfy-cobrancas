@@ -373,6 +373,37 @@ describe('Repasses (split) por destinatário', () => {
   });
 });
 
+describe('Cobranças legadas (sem Payment)', () => {
+  it('link reutilizável: o segundo pagamento não sobrescreve os repasses do primeiro', async () => {
+    const sub = await createSubaccount(prisma, WALLET_A);
+    const charge = await createCharge(prisma, { splits: [{ subaccountId: sub.id, calculatedValue: '80.00' }] });
+    await prisma.charge.update({ where: { id: charge.id }, data: { asaasId: 'lnk_reusable', chargeType: 'REUSABLE' } });
+    const asaas = new FakeAsaas();
+    asaas.on('GET', '/payments/pay_first', {
+      id: 'pay_first', status: 'RECEIVED', paymentLink: 'lnk_reusable', netValue: 100,
+      split: [{ id: 'spl_first', walletId: WALLET_A, totalValue: 80, status: 'DONE' }],
+    });
+    asaas.on('GET', '/payments/pay_second', {
+      id: 'pay_second', status: 'RECEIVED', paymentLink: 'lnk_reusable', netValue: 100,
+      split: [{ id: 'spl_second', walletId: WALLET_A, totalValue: 55, status: 'PENDING' }],
+    });
+    const { processor } = makeProcessor(asaas);
+
+    await deliver(processor, 'PAYMENT_RECEIVED', { id: 'pay_first', status: 'RECEIVED' });
+    const first = await prisma.splitResult.findMany({ where: { chargeId: charge.id } });
+    expect(first).toHaveLength(1);
+    expect(first[0]).toMatchObject({ status: 'COMPLETED', providerSplitId: 'spl_first' });
+    expect(Number(first[0].value)).toBe(80);
+
+    await deliver(processor, 'PAYMENT_RECEIVED', { id: 'pay_second', status: 'RECEIVED' });
+    const after = await prisma.splitResult.findMany({ where: { chargeId: charge.id } });
+    expect(after).toHaveLength(1);
+    expect(after[0]).toMatchObject({ status: 'COMPLETED', providerSplitId: 'spl_first' });
+    expect(Number(after[0].value)).toBe(80);
+    expect((await prisma.charge.findUniqueOrThrow({ where: { id: charge.id } })).orderStatus).toBe('PAID');
+  });
+});
+
 describe('Parcelamentos', () => {
   const four = [
     { id: 'pay-1', installmentNumber: 1, value: 329.41, status: 'CONFIRMED' },
