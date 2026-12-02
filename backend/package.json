@@ -15,7 +15,8 @@
     "test:cov": "jest --coverage",
     "prisma:generate": "prisma generate",
     "prisma:migrate": "prisma migrate dev",
-    "prisma:studio": "prisma studio"
+    "prisma:studio": "prisma studio",
+    "test:integration": "jest --config jest.integration.config.js --runInBand"
   },
   "keywords": [
     "asaas",

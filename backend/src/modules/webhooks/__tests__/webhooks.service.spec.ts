@@ -1,60 +1,49 @@
+import { ForbiddenException } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
-import { Test } from '@nestjs/testing';
-import { getQueueToken } from '@nestjs/bull';
+import { Queue } from 'bull';
 import { PrismaService } from '../../../common/prisma/prisma.service';
+import { WebhookInboxService } from '../webhook-inbox.service';
 import { WebhooksService } from '../webhooks.service';
 
-describe('WebhooksService', () => {
-  let service: WebhooksService;
-  let prisma: any;
-  let queue: { add: jest.Mock };
+const SECRET = 'x'.repeat(40);
 
-  beforeEach(async () => {
-    prisma = {
-      payment: {
-        findFirst: jest.fn().mockResolvedValue({ id: 'payment-local' }),
-      },
-      webhookLog: {
-        create: jest.fn().mockResolvedValue({ id: 'log-1' }),
-        findUnique: jest.fn(),
-        findMany: jest.fn(),
-        count: jest.fn(),
-      },
-    };
-    queue = { add: jest.fn().mockResolvedValue({}) };
+function setup(options: { redis?: 'ready' | 'reconnecting'; add?: jest.Mock } = {}) {
+  const prisma = {
+    payment: { findFirst: jest.fn().mockResolvedValue({ id: 'payment-local' }) },
+    webhookLog: {
+      create: jest.fn().mockResolvedValue({ id: 'log-1' }),
+      findUnique: jest.fn(),
+      findMany: jest.fn(),
+      count: jest.fn(),
+    },
+  };
+  const env: Record<string, string> = { WEBHOOK_SECRET: SECRET, WEBHOOK_ENQUEUE_TIMEOUT_MS: '50' };
+  const config = {
+    get: jest.fn((key: string, fallback?: string) => env[key] ?? fallback),
+  } as unknown as ConfigService;
+  const queue = {
+    client: { status: options.redis ?? 'ready' },
+    add: options.add ?? jest.fn().mockResolvedValue({ id: 'job' }),
+  };
+  const inbox = new WebhookInboxService(
+    prisma as unknown as PrismaService,
+    config,
+    queue as unknown as Queue,
+  );
+  const service = new WebhooksService(prisma as unknown as PrismaService, config, inbox);
+  return { service, prisma, queue };
+}
 
-    const mod = await Test.createTestingModule({
-      providers: [
-        WebhooksService,
-        { provide: PrismaService, useValue: prisma },
-        {
-          provide: ConfigService,
-          useValue: {
-            get: jest.fn((_key: string, fallback?: string) => fallback === '' ? 'secret' : fallback),
-          },
-        },
-        { provide: getQueueToken('webhooks'), useValue: queue },
-      ],
-    }).compile();
+const event = {
+  id: 'evt_123',
+  event: 'PAYMENT_CONFIRMED',
+  payment: { id: 'pay_123', status: 'CONFIRMED', value: 110, customer: 'cus_1', billingType: 'PIX' },
+};
 
-    service = mod.get(WebhooksService);
-  });
-
-  it('persiste o id unico do evento e associa o Payment antes de enfileirar', async () => {
-    await service.handleWebhook(
-      {
-        id: 'evt_123',
-        event: 'PAYMENT_CONFIRMED',
-        payment: {
-          id: 'pay_123',
-          status: 'CONFIRMED',
-          value: 110,
-          customer: 'cus_1',
-          billingType: 'PIX',
-        },
-      },
-      'secret',
-    );
+describe('WebhooksService (recebimento durável)', () => {
+  it('persiste o id único do evento e associa o Payment antes de despachar', async () => {
+    const { service, prisma, queue } = setup();
+    await expect(service.handleWebhook(event, SECRET)).resolves.toEqual({ received: true });
 
     expect(prisma.webhookLog.create).toHaveBeenCalledWith(
       expect.objectContaining({
@@ -62,42 +51,91 @@ describe('WebhooksService', () => {
           providerEventId: 'evt_123',
           paymentId: 'payment-local',
           event: 'PAYMENT_CONFIRMED',
+          status: 'RECEIVED',
         }),
       }),
     );
     expect(queue.add).toHaveBeenCalledWith(
       'process',
-      expect.objectContaining({
-        id: 'evt_123',
-        webhookLogId: 'log-1',
-      }),
-      expect.any(Object),
+      { webhookLogId: 'log-1' },
+      expect.objectContaining({ jobId: 'wh:log-1:0', attempts: 1, removeOnComplete: true }),
+    );
+    // Persistência antes do despacho.
+    expect(prisma.webhookLog.create.mock.invocationCallOrder[0]).toBeLessThan(
+      queue.add.mock.invocationCallOrder[0],
     );
   });
 
-  it('ignora reentrega ja processada com providerEventId persistido', async () => {
-    prisma.webhookLog.create.mockRejectedValue({ code: 'P2002' });
-    prisma.webhookLog.findUnique.mockResolvedValue({
-      id: 'log-1',
-      status: 'PROCESSED',
-    });
-
-    const result = await service.handleWebhook(
-      {
-        id: 'evt_duplicate',
-        event: 'PAYMENT_RECEIVED',
-        payment: {
-          id: 'pay_123',
-          status: 'RECEIVED',
-          value: 110,
-          customer: 'cus_1',
-          billingType: 'PIX',
-        },
-      },
-      'secret',
-    );
-
-    expect(result).toEqual({ received: true, duplicate: true });
+  it('responde 200 sem tocar no Redis quando a fila está indisponível', async () => {
+    const { service, prisma, queue } = setup({ redis: 'reconnecting' });
+    await expect(service.handleWebhook(event, SECRET)).resolves.toEqual({ received: true });
+    expect(prisma.webhookLog.create).toHaveBeenCalled();
     expect(queue.add).not.toHaveBeenCalled();
+  });
+
+  it('não fica preso quando o enfileiramento trava (timeout curto)', async () => {
+    const { service } = setup({ add: jest.fn(() => new Promise(() => undefined)) });
+    const startedAt = Date.now();
+    await expect(service.handleWebhook(event, SECRET)).resolves.toEqual({ received: true });
+    expect(Date.now() - startedAt).toBeLessThan(1_000);
+  });
+
+  it('falha (500) quando o evento não pode ser gravado, para o Asaas reenviar', async () => {
+    const { service, prisma, queue } = setup();
+    prisma.webhookLog.create.mockRejectedValueOnce(new Error('db down'));
+    await expect(service.handleWebhook(event, SECRET)).rejects.toThrow('db down');
+    expect(queue.add).not.toHaveBeenCalled();
+  });
+
+  it('ignora reentrega já processada', async () => {
+    const { service, prisma, queue } = setup();
+    prisma.webhookLog.create.mockRejectedValue({ code: 'P2002' });
+    prisma.webhookLog.findUnique.mockResolvedValue({ id: 'log-1', status: 'PROCESSED', attempts: 1 });
+    await expect(service.handleWebhook(event, SECRET)).resolves.toEqual({
+      received: true,
+      duplicate: true,
+    });
+    expect(queue.add).not.toHaveBeenCalled();
+  });
+
+  it('redespacha reentrega ainda não processada', async () => {
+    const { service, prisma, queue } = setup();
+    prisma.webhookLog.create.mockRejectedValueOnce({ code: 'P2002' });
+    prisma.webhookLog.findUnique.mockResolvedValueOnce({ id: 'log_1', status: 'RECEIVED', attempts: 2 });
+    await expect(service.handleWebhook(event, SECRET)).resolves.toEqual({
+      received: true,
+      duplicate: true,
+    });
+    expect(queue.add).toHaveBeenCalledWith(
+      'process',
+      { webhookLogId: 'log_1' },
+      expect.objectContaining({ jobId: 'wh:log_1:2' }),
+    );
+  });
+
+  it('guarda payload autenticado inválido como falha permanente, sem processar', async () => {
+    const { service, prisma, queue } = setup();
+    await expect(
+      service.handleWebhook({ id: 'evt_bad', event: 'not valid' } as never, SECRET),
+    ).resolves.toEqual({ received: true });
+    expect(prisma.webhookLog.create).toHaveBeenCalledWith(
+      expect.objectContaining({
+        data: expect.objectContaining({
+          providerEventId: 'evt_bad',
+          status: 'FAILED',
+          errorMessage: 'PERMANENT:INVALID_PAYLOAD',
+        }),
+      }),
+    );
+    expect(queue.add).not.toHaveBeenCalled();
+  });
+
+  it('recusa token inválido sem gravar nada', async () => {
+    const { service, prisma } = setup();
+    await expect(service.handleWebhook(event, 'y'.repeat(40))).rejects.toBeInstanceOf(
+      ForbiddenException,
+    );
+    await expect(service.handleWebhook(event, undefined)).rejects.toThrow('Token de webhook ausente');
+    expect(prisma.webhookLog.create).not.toHaveBeenCalled();
   });
 });

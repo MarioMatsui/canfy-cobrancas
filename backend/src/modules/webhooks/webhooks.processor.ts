@@ -3,31 +3,57 @@ import { Logger } from '@nestjs/common';
 import { PaymentStatus, Prisma } from '@prisma/client';
 import { Job } from 'bull';
 import { PrismaService } from '../../common/prisma/prisma.service';
+import { AsaasService } from '../../asaas/asaas.service';
+import { nextProviderCheckAt } from '../payments-domain/check-schedule';
 import {
-  cancelUnpaidInstallmentGroup,
-  getInstallmentMembers,
-  memberPaid,
-  reconcileInstallmentGroup,
-} from '../public-checkout/installment-reconciliation';
-import { AsaasApiException, AsaasService } from '../../asaas/asaas.service';
+  StateContext,
+  applyPaymentState,
+  recordStateEvent,
+  writeSplitResults,
+} from '../payments-domain/payment-state.writer';
+import { PAID_PAYMENT_STATUSES } from '../payments-domain/payment-transitions';
 import {
-  AsaasWebhookPayload,
-  QueuedAsaasWebhookPayload,
-} from './webhooks.service';
+  AsaasPaymentDetail,
+  PAYMENT_WITH_SPLITS_INCLUDE,
+  refreshPaymentFromProvider,
+} from '../payments-domain/provider-sync';
+import { ProviderSplitRow } from '../payments-domain/split-status';
+import {
+  clearSplitRestriction,
+  recordSplitRestriction,
+} from '../payments-domain/split-restrictions';
+import { AsaasWebhookPayload, isValidPayload } from './webhooks.service';
+import { InboxHandlerResult, WebhookInboxService } from './webhook-inbox.service';
 
-type AsaasSplitDetail = {
-  walletId?: string;
-  totalValue?: number;
-  percentualValue?: number;
-  fixedValue?: number;
-  status?: string;
-};
+/** Eventos que alteram o estado de um grupo parcelado (conciliado por GET). */
+const INSTALLMENT_GROUP_EVENTS = new Set([
+  'PAYMENT_CONFIRMED', 'PAYMENT_RECEIVED', 'PAYMENT_OVERDUE',
+  'PAYMENT_REFUNDED', 'PAYMENT_PARTIALLY_REFUNDED', 'PAYMENT_DELETED', 'PAYMENT_RESTORED',
+  'PAYMENT_CREDIT_CARD_CAPTURE_REFUSED', 'PAYMENT_REPROVED_BY_RISK_ANALYSIS',
+  'PAYMENT_SPLIT_DONE', 'PAYMENT_SPLIT_CANCELLED',
+  'PAYMENT_SPLIT_DIVERGENCE_BLOCK', 'PAYMENT_SPLIT_DIVERGENCE_BLOCK_FINISHED',
+]);
 
-type AsaasPaymentDetail = {
-  netValue?: number;
-  paymentLink?: string | null;
-  split?: AsaasSplitDetail[];
-};
+const SPLIT_EVENTS = new Set([
+  'PAYMENT_SPLIT_DONE', 'PAYMENT_SPLIT_CANCELLED',
+  'PAYMENT_SPLIT_DIVERGENCE_BLOCK', 'PAYMENT_SPLIT_DIVERGENCE_BLOCK_FINISHED',
+]);
+
+/** Eventos informativos: registrados sem alterar estado financeiro. */
+const NO_STATE_CHANGE_EVENTS = new Set([
+  'PAYMENT_CREATED', 'PAYMENT_UPDATED', 'PAYMENT_AWAITING_RISK_ANALYSIS',
+  'PAYMENT_APPROVED_BY_RISK_ANALYSIS', 'PAYMENT_AUTHORIZED', 'PAYMENT_ANTICIPATED',
+  'PAYMENT_REFUND_IN_PROGRESS', 'PAYMENT_REFUND_DENIED', 'PAYMENT_RECEIVED_IN_CASH_UNDONE',
+  'PAYMENT_DUNNING_REQUESTED', 'PAYMENT_DUNNING_RECEIVED', 'PAYMENT_BANK_SLIP_VIEWED',
+  'PAYMENT_BANK_SLIP_CANCELLED', 'PAYMENT_CHECKOUT_VIEWED',
+]);
+
+const CHARGEBACK_EVENTS = new Set([
+  'PAYMENT_CHARGEBACK_REQUESTED', 'PAYMENT_CHARGEBACK_DISPUTE',
+  'PAYMENT_AWAITING_CHARGEBACK_REVERSAL',
+]);
+
+type WebhookPayment = NonNullable<AsaasWebhookPayload['payment']>;
 
 @Processor('webhooks')
 export class WebhooksProcessor {
@@ -36,291 +62,210 @@ export class WebhooksProcessor {
   constructor(
     private prisma: PrismaService,
     private asaas: AsaasService,
+    private inbox: WebhookInboxService,
   ) {}
 
+  /**
+   * Jobs carregam apenas o id do log; o payload é lido do banco. Jobs antigos
+   * (com o payload completo) continuam compatíveis porque também trazem
+   * webhookLogId.
+   */
   @Process('process')
-  async handleWebhookEvent(job: Job<QueuedAsaasWebhookPayload>) {
-    const { event, payment, webhookLogId } = job.data;
+  async handleWebhookEvent(job: Job<{ webhookLogId: string }>) {
+    const logId = job.data?.webhookLogId;
+    if (!logId) return;
+    await this.inbox.process(logId, (log) =>
+      this.processEvent(log.payload as unknown as AsaasWebhookPayload, log.id),
+    );
+  }
 
+  async processEvent(
+    payload: AsaasWebhookPayload,
+    webhookLogId: string,
+  ): Promise<InboxHandlerResult> {
+    if (!isValidPayload(payload)) throw new Error('INVALID_PAYLOAD');
+    const { event, payment } = payload;
+    const ctx: StateContext = {
+      source: 'WEBHOOK',
+      reference: event + ' log=' + webhookLogId,
+    };
     this.logger.log('Processando webhook: ' + event);
 
-    try {
-      // Events may refer to any member of the group, not only the first ID.
-      // Never mark an installment sale paid from one PAYMENT_CONFIRMED.
-      if (payment && [
-        'PAYMENT_CONFIRMED', 'PAYMENT_RECEIVED', 'PAYMENT_OVERDUE',
-        'PAYMENT_REFUNDED', 'PAYMENT_DELETED', 'PAYMENT_RESTORED',
-        'PAYMENT_CREDIT_CARD_CAPTURE_REFUSED', 'PAYMENT_REPROVED_BY_RISK_ANALYSIS',
-        'PAYMENT_SPLIT_DONE',
-      ].includes(event)) {
-        const grouped = await this.prisma.payment.findFirst({
-          where: {
-            provider: 'ASAAS',
-            OR: [
-              { providerPaymentId: payment.id },
-              ...(payment.installment ? [{ providerInstallmentId: payment.installment }] : []),
-              { installmentPayments: { some: { providerPaymentId: payment.id } } },
-            ],
-            providerInstallmentId: { not: null },
-          },
-          select: { id: true, chargeId: true, providerInstallmentId: true },
-        });
-        if (grouped?.providerInstallmentId) {
-          await this.attachLogToPayment(webhookLogId, grouped.id);
-          const result = await reconcileInstallmentGroup(this.prisma, this.asaas, grouped.id);
-          if (result === 'PAID') {
-            await this.cancelAlternativePayments(grouped.chargeId, grouped.id);
-          }
-          await this.prisma.webhookLog.update({
-            where: { id: webhookLogId },
-            data: { status: 'PROCESSED', processedAt: new Date(), errorMessage: null },
-          });
-          return;
-        }
-      }
+    if (!payment) {
+      this.logger.warn('Evento sem cobrança associada: ' + event);
+      return 'IGNORED';
+    }
 
-      switch (event) {
-        case 'PAYMENT_CONFIRMED':
-        case 'PAYMENT_RECEIVED':
-          await this.handlePaymentConfirmed(event, payment, webhookLogId);
-          break;
-        case 'PAYMENT_OVERDUE':
-          await this.handlePaymentOverdue(payment, webhookLogId);
-          break;
-        case 'PAYMENT_REFUNDED':
-          await this.handlePaymentRefunded(payment, webhookLogId);
-          break;
-        case 'PAYMENT_CHARGEBACK_REQUESTED':
-        case 'PAYMENT_CHARGEBACK_DISPUTE':
-        case 'PAYMENT_AWAITING_CHARGEBACK_REVERSAL':
-          await this.handleChargebackProgress(payment, webhookLogId);
-          break;
-        case 'PAYMENT_DELETED':
-          await this.handlePaymentTerminal(payment, webhookLogId, PaymentStatus.CANCELLED);
-          break;
-        case 'PAYMENT_CREDIT_CARD_CAPTURE_REFUSED':
-        case 'PAYMENT_REPROVED_BY_RISK_ANALYSIS':
-          await this.handlePaymentTerminal(payment, webhookLogId, PaymentStatus.FAILED);
-          break;
-        case 'PAYMENT_RESTORED':
-          await this.handlePaymentRestored(payment, webhookLogId);
-          break;
-        default:
-          this.logger.warn('Evento não tratado: ' + event);
+    // Events may refer to any member of the group, not only the first ID.
+    // Never mark an installment sale paid from one PAYMENT_CONFIRMED.
+    if (INSTALLMENT_GROUP_EVENTS.has(event)) {
+      const grouped = await this.prisma.payment.findFirst({
+        where: {
+          provider: 'ASAAS',
+          OR: [
+            { providerPaymentId: payment.id },
+            ...(payment.installment ? [{ providerInstallmentId: payment.installment }] : []),
+            { installmentPayments: { some: { providerPaymentId: payment.id } } },
+          ],
+          providerInstallmentId: { not: null },
+        },
+        select: { id: true },
+      });
+      if (grouped) {
+        await this.attachLogToPayment(webhookLogId, grouped.id);
+        const outcome = await refreshPaymentFromProvider(this.prisma, this.asaas, grouped.id, ctx);
+        await this.reschedule(grouped.id, outcome.pendingSplits);
+        return 'PROCESSED';
       }
+    }
 
-      await this.prisma.webhookLog.update({
-        where: { id: webhookLogId },
-        data: {
-          status: 'PROCESSED',
-          processedAt: new Date(),
-          errorMessage: null,
-        },
-      });
-    } catch (error) {
-      this.logger.error('Erro ao processar webhook ' + event);
-      await this.prisma.webhookLog.update({
-        where: { id: webhookLogId },
-        data: {
-          status: 'FAILED',
-          errorMessage: 'PROCESSING_FAILED',
-        },
-      });
-      throw error;
+    if (CHARGEBACK_EVENTS.has(event)) {
+      const local = await this.findPayment(payment.id);
+      if (local) await this.attachLogToPayment(webhookLogId, local.id);
+      // Chargeback solicitado/em disputa ainda não é reembolso definitivo.
+      // A documentação do Asaas prevê tanto reversão para CONFIRMED/RECEIVED
+      // quanto evolução posterior para PAYMENT_REFUNDED. Mantemos o estado
+      // financeiro atual e deixamos o evento final decidir a transição.
+      this.logger.warn(
+        'Chargeback em andamento; estado do pagamento preservado até evento conclusivo.',
+      );
+      return 'PROCESSED';
+    }
+
+    if (NO_STATE_CHANGE_EVENTS.has(event)) {
+      const local = await this.findPayment(payment.id);
+      if (local) await this.attachLogToPayment(webhookLogId, local.id);
+      return 'IGNORED';
+    }
+
+    switch (event) {
+      case 'PAYMENT_CONFIRMED':
+      case 'PAYMENT_RECEIVED':
+        await this.handlePaymentConfirmed(event, payment, webhookLogId, ctx);
+        return 'PROCESSED';
+      case 'PAYMENT_OVERDUE':
+        await this.handleSimpleTransition(payment, webhookLogId, ctx, PaymentStatus.OVERDUE);
+        return 'PROCESSED';
+      case 'PAYMENT_REFUNDED':
+        await this.handlePaymentRefunded(payment, webhookLogId, ctx);
+        return 'PROCESSED';
+      case 'PAYMENT_PARTIALLY_REFUNDED':
+        await this.handlePartialRefund(payment, webhookLogId, ctx);
+        return 'PROCESSED';
+      case 'PAYMENT_DELETED':
+        await this.handleSimpleTransition(payment, webhookLogId, ctx, PaymentStatus.CANCELLED);
+        return 'PROCESSED';
+      case 'PAYMENT_CREDIT_CARD_CAPTURE_REFUSED':
+      case 'PAYMENT_REPROVED_BY_RISK_ANALYSIS':
+        await this.handleSimpleTransition(payment, webhookLogId, ctx, PaymentStatus.FAILED);
+        return 'PROCESSED';
+      case 'PAYMENT_RESTORED':
+        await this.handleSimpleTransition(payment, webhookLogId, ctx, PaymentStatus.PENDING);
+        return 'PROCESSED';
+      case 'PAYMENT_SPLIT_DONE':
+      case 'PAYMENT_SPLIT_CANCELLED':
+      case 'PAYMENT_SPLIT_DIVERGENCE_BLOCK':
+      case 'PAYMENT_SPLIT_DIVERGENCE_BLOCK_FINISHED':
+        await this.handleSplitEvent(payload, payment, webhookLogId, ctx);
+        return 'PROCESSED';
+      default:
+        this.logger.warn('Evento não tratado: ' + event);
+        return 'IGNORED';
     }
   }
 
   private async handlePaymentConfirmed(
     event: string,
-    payment: AsaasWebhookPayload['payment'],
+    payment: WebhookPayment,
     webhookLogId: string,
+    ctx: StateContext,
   ) {
-    if (!payment) return;
-
     const localPayment = await this.findPayment(payment.id);
     if (!localPayment) {
-      await this.handleLegacyPaymentConfirmed(payment);
+      await this.handleLegacyPaymentConfirmed(payment, ctx);
       return;
     }
-
     await this.attachLogToPayment(webhookLogId, localPayment.id);
 
-    let details: AsaasPaymentDetail = {};
+    // O GET é a fonte de verdade (o evento pode ser antigo). Se o Asaas não
+    // responder, usa o objeto do próprio evento, que é a cobrança naquele
+    // momento; as regras de transição impedem regressões.
+    let remote: AsaasPaymentDetail | undefined;
     try {
-      details = await this.asaas.get<AsaasPaymentDetail>(
+      remote = await this.asaas.get<AsaasPaymentDetail>(
         '/payments/' + encodeURIComponent(payment.id),
       );
     } catch {
       this.logger.warn('Não foi possível buscar os detalhes financeiros do pagamento.');
     }
-
-    const status =
-      event === 'PAYMENT_RECEIVED' || payment.status === 'RECEIVED'
-        ? PaymentStatus.RECEIVED
-        : PaymentStatus.CONFIRMED;
-
-    await this.prisma.$transaction([
-      this.prisma.payment.update({
-        where: { id: localPayment.id },
-        data: {
-          status,
-          ...(details.netValue !== undefined ? { netValue: details.netValue } : {}),
-          paidAt: localPayment.paidAt ?? new Date(),
-          failureReason: null,
-        },
-      }),
-      this.prisma.charge.update({
-        where: { id: localPayment.chargeId },
-        data: {
-          orderStatus: 'PAID',
-          status,
-          ...(details.netValue !== undefined ? { netValue: details.netValue } : {}),
-        },
-      }),
-    ]);
-
-    await this.cancelAlternativePayments(localPayment.chargeId, localPayment.id);
-    await this.syncSplitResults(localPayment, details.split ?? []);
-    this.logger.log('Pagamento novo confirmado via Payment.');
-  }
-
-  private async cancelAlternativePayments(
-    chargeId: string,
-    winnerPaymentId: string,
-  ): Promise<void> {
-    const alternatives = await this.prisma.payment.findMany({
-      where: {
-        chargeId,
-        id: { not: winnerPaymentId },
-        status: {
-          in: [PaymentStatus.PENDING, PaymentStatus.OVERDUE],
-        },
-      },
-      select: {
-        id: true,
-        providerPaymentId: true,
-        providerInstallmentId: true,
-        installments: true,
-      },
-    });
-
-    for (const alternative of alternatives) {
-      if (!alternative.providerPaymentId) {
-        await this.prisma.payment.update({
-          where: { id: alternative.id },
-          data: { status: PaymentStatus.CANCELLED },
-        });
-        continue;
-      }
-
-      if (alternative.providerInstallmentId) {
-        const members = await getInstallmentMembers(
-          this.asaas, alternative.providerInstallmentId, alternative.installments,
-        );
-        if (members.some((member) => memberPaid(member.status))) {
-          this.logger.error(
-            'Parcelamento alternativo parcialmente/totalmente confirmado. Não cancelar nem marcar venda duplicada sem conciliação.',
-          );
-          continue;
-        }
-        await cancelUnpaidInstallmentGroup(
-          this.asaas, alternative.providerInstallmentId, alternative.installments,
-        );
-        await this.prisma.payment.update({
-          where: { id: alternative.id }, data: { status: PaymentStatus.CANCELLED },
-        });
-        continue;
-      }
-
-      let remote: { status?: string };
-      try {
-        remote = await this.asaas.get<{ status?: string }>(
-          '/payments/' + encodeURIComponent(alternative.providerPaymentId),
-        );
-      } catch (error) {
-        if (error instanceof AsaasApiException && error.providerStatus === 404) {
-          await this.prisma.payment.update({
-            where: { id: alternative.id },
-            data: { status: PaymentStatus.CANCELLED },
-          });
-          continue;
-        }
-        throw error;
-      }
-
-      if (remote.status === 'CONFIRMED' || remote.status === 'RECEIVED') {
-        await this.prisma.payment.update({
-          where: { id: alternative.id },
-          data: {
-            status:
-              remote.status === 'RECEIVED'
-                ? PaymentStatus.RECEIVED
-                : PaymentStatus.CONFIRMED,
-            paidAt: new Date(),
+    const outcome = await refreshPaymentFromProvider(
+      this.prisma,
+      this.asaas,
+      localPayment.id,
+      ctx,
+      remote
+        ? { remote, mode: 'SNAPSHOT' }
+        : {
+            remote: {
+              ...payment,
+              status:
+                event === 'PAYMENT_RECEIVED' || payment.status === 'RECEIVED'
+                  ? 'RECEIVED'
+                  : 'CONFIRMED',
+            },
+            mode: 'EVENT',
           },
-        });
-        this.logger.error(
-          'Mais de um método da mesma cobrança foi pago antes da conciliação.',
-        );
-        continue;
-      }
-
-      if (remote.status === 'REFUNDED') {
-        await this.prisma.payment.update({
-          where: { id: alternative.id },
-          data: { status: PaymentStatus.REFUNDED },
-        });
-        continue;
-      }
-
-      if (alternative.providerInstallmentId) {
-        await cancelUnpaidInstallmentGroup(
-          this.asaas, alternative.providerInstallmentId, alternative.installments,
-        );
-      } else {
-        await this.asaas.delete<void>(
-          '/payments/' + encodeURIComponent(alternative.providerPaymentId),
-        );
-      }
-      await this.prisma.payment.update({
-        where: { id: alternative.id },
-        data: { status: PaymentStatus.CANCELLED },
-      });
+    );
+    await this.reschedule(localPayment.id, outcome.pendingSplits);
+    if (PAID_PAYMENT_STATUSES.has(outcome.status)) {
+      this.logger.log('Pagamento novo confirmado via Payment.');
     }
   }
 
-  private async handlePaymentOverdue(
-    payment: AsaasWebhookPayload['payment'],
+  private async handleSimpleTransition(
+    payment: WebhookPayment,
     webhookLogId: string,
+    ctx: StateContext,
+    target: PaymentStatus,
   ) {
-    if (!payment) return;
     const localPayment = await this.findPayment(payment.id);
     if (!localPayment) {
-      await this.prisma.charge.updateMany({
-        where: { asaasId: payment.id },
-        data: { status: 'OVERDUE' },
+      if (target === PaymentStatus.OVERDUE) {
+        // Cobrança legada: só vence o que ainda estava pendente.
+        await this.prisma.charge.updateMany({
+          where: { asaasId: payment.id, status: 'PENDING' },
+          data: { status: 'OVERDUE' },
+        });
+      }
+      return;
+    }
+    await this.attachLogToPayment(webhookLogId, localPayment.id);
+    const result = await this.prisma.$transaction((tx) =>
+      applyPaymentState(tx, {
+        paymentId: localPayment.id,
+        target,
+        mode: 'EVENT',
+        ...(target === PaymentStatus.FAILED ? { failureReason: 'PROVIDER_PAYMENT_FAILED' } : {}),
+        ...ctx,
+      }),
+    );
+    if (result.conflict) {
+      // Evento contraditório com o estado local (ex.: remoção de cobrança
+      // já paga): agenda conferência imediata pelo GET na sincronização.
+      await this.prisma.payment.update({
+        where: { id: localPayment.id },
+        data: { providerNextCheckAt: new Date() },
       });
       return;
     }
-
-    await this.attachLogToPayment(webhookLogId, localPayment.id);
-    await this.prisma.payment.update({
-      where: { id: localPayment.id },
-      data: { status: 'OVERDUE' },
-    });
-    if (localPayment.charge.orderStatus !== 'PAID') {
-      await this.prisma.charge.update({
-        where: { id: localPayment.chargeId },
-        data: { orderStatus: 'PENDING_PAYMENT', status: 'OVERDUE' },
-      });
-    }
+    await this.reschedule(localPayment.id, false);
   }
 
   private async handlePaymentRefunded(
-    payment: AsaasWebhookPayload['payment'],
+    payment: WebhookPayment,
     webhookLogId: string,
+    ctx: StateContext,
   ) {
-    if (!payment) return;
     const localPayment = await this.findPayment(payment.id);
     if (!localPayment) {
       await this.prisma.charge.updateMany({
@@ -329,124 +274,153 @@ export class WebhooksProcessor {
       });
       return;
     }
-
     await this.attachLogToPayment(webhookLogId, localPayment.id);
-    await this.prisma.$transaction([
-      this.prisma.payment.update({
-        where: { id: localPayment.id },
-        data: { status: 'REFUNDED' },
-      }),
-      this.prisma.charge.update({
-        where: { id: localPayment.chargeId },
-        data: { orderStatus: 'REFUNDED', status: 'REFUNDED' },
-      }),
-    ]);
+    await this.prisma.$transaction(async (tx) => {
+      // O pedido só vira REFUNDED se nenhum outro pagamento válido existir.
+      await applyPaymentState(tx, {
+        paymentId: localPayment.id,
+        target: PaymentStatus.REFUNDED,
+        mode: 'EVENT',
+        ...ctx,
+      });
+      // O estorno reverte as transferências de split: atualiza os repasses
+      // já registrados com a evidência do evento.
+      if (Array.isArray(payment.split)) {
+        await writeSplitResults(tx, {
+          chargeId: localPayment.chargeId,
+          paymentId: localPayment.id,
+          chargeSplits: localPayment.charge.splits,
+          providerSplits: payment.split,
+          expectedRowsPerRecipient: 1,
+          mode: 'EVENT',
+          onlyExisting: true,
+          ...ctx,
+        });
+      }
+    });
+    await this.reschedule(localPayment.id, false);
   }
 
-  private async handleChargebackProgress(
-    payment: AsaasWebhookPayload['payment'],
+  private async handlePartialRefund(
+    payment: WebhookPayment,
     webhookLogId: string,
+    ctx: StateContext,
   ) {
-    if (!payment) return;
+    const localPayment = await this.findPayment(payment.id);
+    if (!localPayment) return;
+    await this.attachLogToPayment(webhookLogId, localPayment.id);
+    // Estorno parcial não muda o status do pagamento (continua pago com valor
+    // menor). Registra para auditoria e atualiza repasses com a evidência.
+    await this.prisma.$transaction(async (tx) => {
+      await recordStateEvent(tx, {
+        entity: 'PAYMENT',
+        entityId: localPayment.id,
+        paymentId: localPayment.id,
+        chargeId: localPayment.chargeId,
+        fromStatus: localPayment.status,
+        toStatus: 'PARTIALLY_REFUNDED',
+        ...ctx,
+      });
+      if (Array.isArray(payment.split)) {
+        await writeSplitResults(tx, {
+          chargeId: localPayment.chargeId,
+          paymentId: localPayment.id,
+          chargeSplits: localPayment.charge.splits,
+          providerSplits: payment.split,
+          expectedRowsPerRecipient: 1,
+          mode: 'EVENT',
+          onlyExisting: true,
+          ...ctx,
+        });
+      }
+    });
+    this.logger.warn('Estorno parcial registrado; revisar valores com o financeiro.');
+  }
+
+  /**
+   * PAYMENT_SPLIT_*: um evento por split (additionalInfo.splitId). O objeto
+   * da cobrança no evento traz o array `split`; cada repasse é identificado
+   * pela wallet do destinatário.
+   */
+  private async handleSplitEvent(
+    payload: AsaasWebhookPayload,
+    payment: WebhookPayment,
+    webhookLogId: string,
+    ctx: StateContext,
+  ) {
+    const splitId = typeof payload.additionalInfo?.splitId === 'string'
+      ? payload.additionalInfo.splitId
+      : undefined;
+    let rows: ProviderSplitRow[] | undefined = Array.isArray(payment.split)
+      ? payment.split.map((row) => ({ ...row }))
+      : undefined;
+    if (rows && splitId && payload.event === 'PAYMENT_SPLIT_DONE') {
+      const row = rows.find((item) => item.id === splitId);
+      if (row) row.status = 'DONE';
+    }
 
     const localPayment = await this.findPayment(payment.id);
     if (localPayment) {
       await this.attachLogToPayment(webhookLogId, localPayment.id);
+      const knownRow = !splitId || rows?.some((row) => row.id === splitId);
+      if (!rows || !knownRow || !PAID_PAYMENT_STATUSES.has(localPayment.status)) {
+        // Sem dados suficientes no evento (ou pagamento ainda não confirmado
+        // localmente): uma leitura direta resolve o estado completo.
+        const outcome = await refreshPaymentFromProvider(this.prisma, this.asaas, localPayment.id, ctx);
+        await this.reschedule(localPayment.id, outcome.pendingSplits);
+        return;
+      }
+      const outcome = await this.prisma.$transaction(async (tx) => {
+        const result = await writeSplitResults(tx, {
+          chargeId: localPayment.chargeId,
+          paymentId: localPayment.id,
+          chargeSplits: localPayment.charge.splits,
+          providerSplits: rows,
+          expectedRowsPerRecipient: 1,
+          mode: 'EVENT',
+          ...ctx,
+        });
+        await this.applyRestrictionEvidence(tx, result);
+        return tx.splitResult.count({ where: { paymentId: localPayment.id, status: 'PENDING' } });
+      });
+      await this.reschedule(localPayment.id, outcome > 0);
+      return;
     }
 
-    // Chargeback solicitado/em disputa ainda não é reembolso definitivo.
-    // A documentação do Asaas prevê tanto reversão para CONFIRMED/RECEIVED
-    // quanto evolução posterior para PAYMENT_REFUNDED. Mantemos o estado
-    // financeiro atual e deixamos o evento final decidir a transição.
-    this.logger.warn(
-      'Chargeback em andamento; estado do pagamento preservado até evento conclusivo.',
-    );
-  }
-
-  private async handlePaymentTerminal(
-    payment: AsaasWebhookPayload['payment'],
-    webhookLogId: string,
-    status: PaymentStatus,
-  ) {
-    if (!payment) return;
-    const localPayment = await this.findPayment(payment.id);
-    if (!localPayment) return;
-
-    await this.attachLogToPayment(webhookLogId, localPayment.id);
-    await this.prisma.payment.update({
-      where: { id: localPayment.id },
-      data: {
-        status,
-        ...(status === PaymentStatus.FAILED
-          ? { failureReason: 'PROVIDER_PAYMENT_FAILED' }
-          : {}),
-      },
+    // Cobrança legada (sem Payment): repasses ligados apenas à Charge.
+    const charge = await this.prisma.charge.findFirst({
+      where: { asaasId: payment.id },
+      include: { splits: { include: { subaccount: true } } },
     });
-
-    if (localPayment.charge.orderStatus === 'PAID') return;
-
-    const anotherActive = await this.prisma.payment.count({
-      where: {
-        chargeId: localPayment.chargeId,
-        id: { not: localPayment.id },
-        status: {
-          in: [
-            PaymentStatus.PENDING,
-            PaymentStatus.OVERDUE,
-            PaymentStatus.CONFIRMED,
-            PaymentStatus.RECEIVED,
-          ],
-        },
-      },
-    });
-
-    await this.prisma.charge.update({
-      where: { id: localPayment.chargeId },
-      data: {
-        orderStatus: anotherActive > 0 ? 'PENDING_PAYMENT' : 'READY',
-        status: status,
-      },
+    if (!charge || !rows) return;
+    await this.prisma.$transaction(async (tx) => {
+      const result = await writeSplitResults(tx, {
+        chargeId: charge.id,
+        paymentId: null,
+        chargeSplits: charge.splits,
+        providerSplits: rows,
+        mode: 'EVENT',
+        onlyExisting: true,
+        ...ctx,
+      });
+      await this.applyRestrictionEvidence(tx, result);
     });
   }
 
-  private async handlePaymentRestored(
-    payment: AsaasWebhookPayload['payment'],
-    webhookLogId: string,
+  private async applyRestrictionEvidence(
+    tx: Prisma.TransactionClient,
+    result: { completedWalletIds: string[]; unableWalletIds: string[] },
   ) {
-    if (!payment) return;
-    const localPayment = await this.findPayment(payment.id);
-    if (!localPayment) return;
-    await this.attachLogToPayment(webhookLogId, localPayment.id);
-    await this.prisma.$transaction([
-      this.prisma.payment.update({
-        where: { id: localPayment.id },
-        data: { status: 'PENDING', failureReason: null },
-      }),
-      this.prisma.charge.update({
-        where: { id: localPayment.chargeId },
-        data: { orderStatus: 'PENDING_PAYMENT', status: 'PENDING' },
-      }),
-    ]);
+    await clearSplitRestriction(tx, result.completedWalletIds);
+    if (result.unableWalletIds.length > 0) {
+      await recordSplitRestriction(tx, result.unableWalletIds, 'WALLET_UNABLE_TO_RECEIVE');
+    }
   }
 
   private findPayment(providerPaymentId: string) {
     return this.prisma.payment.findFirst({
-      where: {
-        provider: 'ASAAS',
-        providerPaymentId,
-      },
-      include: {
-        charge: {
-          include: {
-            splits: {
-              include: {
-                subaccount: true,
-              },
-              orderBy: { createdAt: 'asc' },
-            },
-          },
-        },
-      },
+      where: { provider: 'ASAAS', providerPaymentId },
+      include: PAYMENT_WITH_SPLITS_INCLUDE,
     });
   }
 
@@ -457,57 +431,23 @@ export class WebhooksProcessor {
     });
   }
 
-  private async syncSplitResults(
-    payment: NonNullable<Awaited<ReturnType<WebhooksProcessor['findPayment']>>>,
-    asaasSplits: AsaasSplitDetail[],
-  ) {
-    for (const split of payment.charge.splits) {
-      const providerSplit = split.subaccount.walletId
-        ? asaasSplits.find((item) => item.walletId === split.subaccount.walletId)
-        : undefined;
-      const lockedValue =
-        split.calculatedValue != null
-          ? Number(split.calculatedValue)
-          : split.fixedValue != null
-            ? Number(split.fixedValue)
-            : 0;
-      const value =
-        typeof providerSplit?.totalValue === 'number'
-          ? providerSplit.totalValue
-          : lockedValue;
-
-      const data = {
-        chargeId: payment.chargeId,
-        paymentId: payment.id,
-        receiverSubaccountId: split.subaccountId,
-        value,
-        percentage:
-          typeof providerSplit?.percentualValue === 'number'
-            ? providerSplit.percentualValue
-            : split.percentage,
-        fixedValue:
-          typeof providerSplit?.fixedValue === 'number'
-            ? providerSplit.fixedValue
-            : split.calculatedValue ?? split.fixedValue,
-        status: providerSplit?.status || 'COMPLETED',
-      };
-
-      await this.prisma.splitResult.upsert({
-        where: {
-          paymentId_receiverSubaccountId: {
-            paymentId: payment.id,
-            receiverSubaccountId: split.subaccountId,
-          },
-        },
-        create: data,
-        update: data,
-      });
-    }
+  /** Mantém a agenda da sincronização coerente com o estado após o evento. */
+  private async reschedule(paymentId: string, pendingSplits: boolean) {
+    const payment = await this.prisma.payment.findUnique({
+      where: { id: paymentId },
+      select: { status: true, createdAt: true, paidAt: true, installments: true },
+    });
+    if (!payment) return;
+    await this.prisma.payment.update({
+      where: { id: paymentId },
+      data: {
+        providerCheckedAt: new Date(),
+        providerNextCheckAt: nextProviderCheckAt({ ...payment, pendingSplits }),
+      },
+    });
   }
 
-  private async handleLegacyPaymentConfirmed(
-    payment: NonNullable<AsaasWebhookPayload['payment']>,
-  ) {
+  private async handleLegacyPaymentConfirmed(payment: WebhookPayment, ctx: StateContext) {
     let details: AsaasPaymentDetail = {};
     try {
       details = await this.asaas.get<AsaasPaymentDetail>(
@@ -534,45 +474,42 @@ export class WebhooksProcessor {
       return;
     }
 
-    const status = payment.status === 'RECEIVED' ? 'RECEIVED' : 'CONFIRMED';
-    await this.prisma.charge.update({
-      where: { id: charge.id },
-      data: {
-        orderStatus: 'PAID',
-        status,
-        ...(details.netValue !== undefined ? { netValue: details.netValue } : {}),
-      },
-    });
-
-    const existingSplits = await this.prisma.splitResult.count({
-      where: { chargeId: charge.id, paymentId: null },
-    });
-    if (existingSplits > 0) return;
-
-    for (const split of charge.splits) {
-      const providerSplit = split.subaccount.walletId
-        ? details.split?.find((item) => item.walletId === split.subaccount.walletId)
-        : undefined;
-      const fallback =
-        split.calculatedValue != null
-          ? Number(split.calculatedValue)
-          : split.fixedValue != null
-            ? Number(split.fixedValue)
-            : 0;
-      await this.prisma.splitResult.create({
+    const status = payment.status === 'RECEIVED' || details.status === 'RECEIVED'
+      ? 'RECEIVED'
+      : 'CONFIRMED';
+    const legacyCharge = charge;
+    await this.prisma.$transaction(async (tx) => {
+      await tx.charge.update({
+        where: { id: legacyCharge.id },
         data: {
-          chargeId: charge.id,
-          paymentId: null,
-          receiverSubaccountId: split.subaccountId,
-          value:
-            typeof providerSplit?.totalValue === 'number'
-              ? providerSplit.totalValue
-              : fallback,
-          percentage: split.percentage,
-          fixedValue: split.fixedValue,
-          status: providerSplit?.status || 'COMPLETED',
+          orderStatus: 'PAID',
+          // Nunca rebaixa RECEIVED para CONFIRMED.
+          status: legacyCharge.status === 'RECEIVED' ? 'RECEIVED' : status,
+          ...(details.netValue !== undefined ? { netValue: details.netValue } : {}),
         },
       });
-    }
+      if (legacyCharge.orderStatus !== 'PAID') {
+        await recordStateEvent(tx, {
+          entity: 'CHARGE',
+          entityId: legacyCharge.id,
+          chargeId: legacyCharge.id,
+          fromStatus: legacyCharge.orderStatus,
+          toStatus: 'PAID',
+          ...ctx,
+        });
+      }
+      const providerSplits = Array.isArray(details.split)
+        ? details.split
+        : Array.isArray(payment.split) ? payment.split : undefined;
+      const result = await writeSplitResults(tx, {
+        chargeId: legacyCharge.id,
+        paymentId: null,
+        chargeSplits: legacyCharge.splits,
+        providerSplits,
+        mode: Array.isArray(details.split) ? 'SNAPSHOT' : 'EVENT',
+        ...ctx,
+      });
+      await this.applyRestrictionEvidence(tx, result);
+    });
   }
 }
