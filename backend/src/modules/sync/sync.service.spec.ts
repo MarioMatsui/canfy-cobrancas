@@ -1,7 +1,7 @@
 import { Logger } from '@nestjs/common';
 import { AsaasService } from '../../asaas/asaas.service';
 import { PrismaService } from '../../common/prisma/prisma.service';
-import { SyncService } from './sync.service';
+import { SyncCategory, SyncService, allocateSyncBudget } from './sync.service';
 
 // Os cenários de conciliação (Pix recebido, alternativo cancelado, 404, 429,
 // claims concorrentes) rodam contra PostgreSQL real em
@@ -78,5 +78,39 @@ describe('SyncService reentrancy guard', () => {
     const service = new SyncService({ $queryRaw: jest.fn().mockResolvedValue([]) } as unknown as PrismaService, asaas);
     await service.syncChargeStatuses();
     expect(asaas.runInLane).toHaveBeenCalledWith('background', expect.any(Function), 'charge-sync');
+  });
+});
+
+describe('allocateSyncBudget', () => {
+  const categories: SyncCategory[] = ['payments', 'legacy', 'reusable'];
+
+  it.each([1, 2, 3, 5, 10, 15, 50])('distribui exatamente o orçamento %i', (budget) => {
+    for (let cycle = 0; cycle < 6; cycle++) {
+      const { shares, order } = allocateSyncBudget(budget, cycle);
+      expect(shares.payments + shares.legacy + shares.reusable).toBe(budget);
+      expect([...order].sort()).toEqual([...categories].sort());
+    }
+  });
+
+  it.each([1, 2, 3, 5, 10, 50])('toda categoria recebe cota em até 3 ciclos consecutivos (orçamento %i)', (budget) => {
+    for (let first = 0; first < 6; first++) {
+      for (const category of categories) {
+        const served = [first, first + 1, first + 2].some(
+          (cycle) => allocateSyncBudget(budget, cycle).shares[category] > 0,
+        );
+        expect(served).toBe(true);
+      }
+    }
+  });
+
+  it('mantém a proporção 60/20/20 com orçamento suficiente', () => {
+    expect(allocateSyncBudget(15, 0).shares).toEqual({ payments: 9, legacy: 3, reusable: 3 });
+    expect(allocateSyncBudget(50, 0).shares).toEqual({ payments: 30, legacy: 10, reusable: 10 });
+  });
+
+  it('a ordem de execução gira a cada ciclo', () => {
+    expect(allocateSyncBudget(10, 0).order).toEqual(['payments', 'legacy', 'reusable']);
+    expect(allocateSyncBudget(10, 1).order).toEqual(['legacy', 'reusable', 'payments']);
+    expect(allocateSyncBudget(10, 2).order).toEqual(['reusable', 'payments', 'legacy']);
   });
 });

@@ -69,6 +69,39 @@ function errorCode(error: unknown): string {
  * orçamento da faixa "background" do governador de chamadas ao Asaas e o
  * ciclo para no primeiro sinal de limite (429/cooldown).
  */
+export type SyncCategory = 'payments' | 'legacy' | 'reusable';
+
+/** Ordem de prioridade financeira (fluxo atual primeiro). */
+const SYNC_PRIORITY: readonly SyncCategory[] = ['payments', 'legacy', 'reusable'];
+/** Pesos da cota garantida por ciclo: 60% / 20% / 20%. */
+const SYNC_WEIGHTS: Readonly<Record<SyncCategory, number>> = { payments: 3, legacy: 1, reusable: 1 };
+
+/**
+ * Divide o orçamento do ciclo entre as categorias de forma proporcional. O
+ * resto da divisão (e, com orçamento menor que 3, a própria vez de consultar)
+ * gira a cada ciclo, de modo que toda categoria é atendida em no máximo três
+ * ciclos, mesmo com volume contínuo de pagamentos novos.
+ */
+export function allocateSyncBudget(
+  budget: number,
+  cycle: number,
+): { order: SyncCategory[]; shares: Record<SyncCategory, number> } {
+  const total = Math.max(0, Math.floor(budget));
+  const weightSum = SYNC_PRIORITY.reduce((sum, category) => sum + SYNC_WEIGHTS[category], 0);
+  const shares = { payments: 0, legacy: 0, reusable: 0 } as Record<SyncCategory, number>;
+  let assigned = 0;
+  for (const category of SYNC_PRIORITY) {
+    shares[category] = Math.floor((total * SYNC_WEIGHTS[category]) / weightSum);
+    assigned += shares[category];
+  }
+  const start = ((cycle % SYNC_PRIORITY.length) + SYNC_PRIORITY.length) % SYNC_PRIORITY.length;
+  const order = SYNC_PRIORITY.map((_, i) => SYNC_PRIORITY[(start + i) % SYNC_PRIORITY.length]);
+  for (let i = 0; assigned < total; i++, assigned++) {
+    shares[order[i % order.length]]++;
+  }
+  return { order, shares };
+}
+
 @Injectable()
 export class SyncService {
   private readonly logger = new Logger(SyncService.name);
@@ -77,6 +110,7 @@ export class SyncService {
   private chargeSyncRunning = false;
   private balanceSyncRunning = false;
   private splitSweepRunning = false;
+  private syncCycle = 0;
 
   private readonly batchSize: number;
   private readonly balanceSyncEnabled: boolean;
@@ -127,13 +161,26 @@ export class SyncService {
     if (budget <= 0) return;
 
     const stats = { checked: 0, updated: 0, errors: 0, stoppedBy: null as string | null };
-    const payments = await this.syncNewPayments(budget, stats);
-    let remaining = budget - payments;
-    if (!stats.stoppedBy && remaining > 0) {
-      remaining -= await this.syncLegacyCharges(remaining, stats);
+    const run = (category: SyncCategory, limit: number): Promise<number> =>
+      category === 'payments'
+        ? this.syncNewPayments(limit, stats)
+        : category === 'legacy'
+          ? this.syncLegacyCharges(limit, stats)
+          : this.syncReusableCharges(limit, stats);
+
+    // 1º passo: cota proporcional garantida a cada categoria, em ordem que
+    // gira a cada ciclo (nenhuma fica sempre por último quando o orçamento
+    // acaba no meio do ciclo). 2º passo: a sobra de quem tinha pouco a
+    // consultar vai, por prioridade, para quem ainda tem itens vencidos.
+    const { order, shares } = allocateSyncBudget(budget, this.syncCycle++);
+    let used = 0;
+    for (const category of order) {
+      if (stats.stoppedBy) break;
+      used += await run(category, shares[category]);
     }
-    if (!stats.stoppedBy && remaining > 0) {
-      await this.syncReusableCharges(remaining, stats);
+    for (const category of SYNC_PRIORITY) {
+      if (stats.stoppedBy || used >= budget) break;
+      used += await run(category, budget - used);
     }
 
     this.lastChargeSync = {

@@ -619,6 +619,51 @@ describe('Sincronização periódica', () => {
     }
   });
 
+  it('volume contínuo de pagamentos novos não impede legadas e links reutilizáveis', async () => {
+    const charge = await createCharge(prisma);
+    await prisma.payment.createMany({
+      data: Array.from({ length: 120 }, (_, i) => ({
+        chargeId: charge.id, providerPaymentId: 'pay_flood_' + i, billingType: 'PIX',
+        amount: '10.00', status: PaymentStatus.PENDING,
+      })),
+    });
+    for (let i = 0; i < 3; i++) {
+      const legacy = await createCharge(prisma);
+      await prisma.charge.update({ where: { id: legacy.id }, data: { asaasId: 'pay_legacy_' + i, chargeType: 'CUSTOM' } });
+    }
+    for (let i = 0; i < 2; i++) {
+      const link = await createCharge(prisma);
+      await prisma.charge.update({
+        where: { id: link.id },
+        data: { asaasId: 'lnk_' + i, chargeType: 'REUSABLE', isActive: true },
+      });
+    }
+    const asaas = new FakeAsaas()
+      .on('GET', /^\/payments\/pay_flood_/, { status: 'PENDING' })
+      .on('GET', /^\/payments\/pay_legacy_/, { status: 'PENDING' })
+      .on('GET', /^\/payments\?paymentLink=/, { data: [] });
+    const sync = makeSync(asaas, 10);
+
+    await sync.syncChargeStatuses();
+
+    expect(asaas.count('GET', /^\/payments\/pay_flood_/)).toBe(6);
+    expect(asaas.count('GET', /^\/payments\/pay_legacy_/)).toBe(2);
+    expect(asaas.count('GET', /^\/payments\?paymentLink=/)).toBe(2);
+    expect(asaas.calls).toHaveLength(10);
+  });
+
+  it('sem pagamentos novos vencidos, as cobranças legadas usam o orçamento inteiro', async () => {
+    for (let i = 0; i < 12; i++) {
+      const legacy = await createCharge(prisma);
+      await prisma.charge.update({ where: { id: legacy.id }, data: { asaasId: 'pay_legacy_' + i, chargeType: 'CUSTOM' } });
+    }
+    const asaas = new FakeAsaas().on('GET', /^\/payments\/pay_legacy_/, { status: 'PENDING' });
+
+    await makeSync(asaas, 10).syncChargeStatuses();
+
+    expect(asaas.count('GET', /^\/payments\/pay_legacy_/)).toBe(10);
+  });
+
   it('claims concorrentes cobrem 500+ pagamentos sem sobreposição nem starvation', async () => {
     const charge = await createCharge(prisma);
     const base = Date.now() - 3 * 24 * 3600_000;
