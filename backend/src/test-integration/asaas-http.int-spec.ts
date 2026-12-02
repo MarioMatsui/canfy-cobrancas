@@ -85,10 +85,47 @@ describe('AsaasService contra servidor HTTP local', () => {
     expect(standard.kind).toBe('LOCAL_THROTTLED');
     expect(requests).toHaveLength(1);
 
-    // Checkout (crítico): no máximo uma sonda por intervalo.
-    await failure(asaas.get('/payments/pay_4'));
-    const secondProbe = await failure(asaas.get('/payments/pay_5'));
-    expect(secondProbe.kind).toBe('LOCAL_THROTTLED');
+    // O provedor informou o prazo (RateLimit-Reset): nem o checkout (crítico)
+    // envia requisições antes dele, nem leitura nem escrita.
+    expect((await failure(asaas.get('/payments/pay_4'))).kind).toBe('LOCAL_THROTTLED');
+    expect((await failure(asaas.post('/payments', { value: 1 }))).kind).toBe('LOCAL_THROTTLED');
+    expect(requests).toHaveLength(1);
+  });
+
+  it('429 de cota sem prazo informado: no máximo uma sonda crítica (GET) por intervalo, nunca escrita', async () => {
+    handler = (_req, res) =>
+      json(res, 429, {
+        errors: [{ code: 'too_many_requests', description: 'Cota de requisições das últimas 12 horas excedida' }],
+      });
+    const asaas = service();
+
+    await failure(asaas.runInLane('background', () => asaas.get('/payments/pay_1')));
+    expect((await failure(asaas.post('/payments', { value: 1 }))).kind).toBe('LOCAL_THROTTLED');
+    expect((await failure(asaas.get('/payments/pay_2'))).kind).toBe('RATE_LIMIT_QUOTA'); // sonda
+    expect((await failure(asaas.get('/payments/pay_3'))).kind).toBe('LOCAL_THROTTLED');
+    expect(requests.map((r) => r.method)).toEqual(['GET', 'GET']);
+  });
+
+  it('resposta 200 de requisição enviada antes do 429 (fora de ordem) não libera o cooldown', async () => {
+    handler = (req, res) => {
+      if (req.url?.includes('/payments/slow')) {
+        setTimeout(() => json(res, 200, { id: 'slow', status: 'PENDING' }), 300);
+        return;
+      }
+      json(res, 429, {
+        errors: [{ code: 'too_many_requests', description: 'Cota de requisições das últimas 12 horas excedida' }],
+      });
+    };
+    const asaas = service();
+
+    const slow = asaas.get('/payments/slow');
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    expect((await failure(asaas.get('/payments/pay_1'))).kind).toBe('RATE_LIMIT_QUOTA');
+    await expect(slow).resolves.toMatchObject({ id: 'slow' });
+
+    const after = await failure(asaas.runInLane('background', () => asaas.get('/payments/pay_2')));
+    expect(after.kind).toBe('LOCAL_THROTTLED');
+    expect(asaas.cooldownUntil()).toBeGreaterThan(Date.now());
     expect(requests).toHaveLength(2);
   });
 

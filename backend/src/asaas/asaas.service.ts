@@ -261,7 +261,7 @@ export class AsaasService {
       } catch {
         const kind: AsaasErrorKind = controller.signal.aborted ? 'TIMEOUT' : 'NETWORK';
         const durationMs = Date.now() - startedAt;
-        this.governor.record(credential.fingerprint, credential.label, route, { ok: false, kind });
+        this.governor.record(credential.fingerprint, credential.label, route, { ok: false, kind }, startedAt);
         this.metrics.observe(upperMethod, route, durationMs, { ok: false, kind });
         this.logger.error(
           'Falha de rede ou timeout na comunicação com o Asaas.' +
@@ -306,7 +306,7 @@ export class AsaasService {
           kind,
           rateLimit,
           retryAfterMs,
-        });
+        }, startedAt);
         this.metrics.observe(upperMethod, route, durationMs, {
           ok: false,
           kind,
@@ -347,7 +347,7 @@ export class AsaasService {
       this.governor.record(credential.fingerprint, credential.label, route, {
         ok: true,
         rateLimit,
-      });
+      }, startedAt);
 
       if (response.status === 204) {
         this.metrics.observe(upperMethod, route, Date.now() - startedAt, { ok: true });

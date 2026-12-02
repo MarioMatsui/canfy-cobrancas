@@ -51,12 +51,19 @@ export class LocalThrottleError extends Error {
 type Waiter = {
   lane: AsaasLane;
   isGet: boolean;
+  route: string;
   resolve: () => void;
   reject: (error: Error) => void;
   timer: NodeJS.Timeout;
 };
 
-type Block = { until: number; kind: AsaasErrorKind; exact: boolean };
+/**
+ * since: início do bloqueio (só requisições enviadas depois dele provam que o
+ * limite foi liberado). notBefore: prazo informado pelo provedor
+ * (Retry-After / RateLimit-Reset); antes dele nada é enviado nem liberado.
+ * Sem prazo do provedor (backoff estimado), notBefore = 0.
+ */
+type Block = { since: number; until: number; notBefore: number; kind: AsaasErrorKind };
 
 class CredentialState {
   inFlightGet = 0;
@@ -67,6 +74,8 @@ class CredentialState {
   accountBlock?: Block;
   endpointBlocks = new Map<string, Block>();
   consecutiveRateLimits = 0;
+  lastRateLimitAt = 0;
+  lastConcurrencyReductionAt = 0;
   lastProbeAt = 0;
   rateLimit?: { limit?: number; remaining?: number; resetAt?: number; observedAt: number };
   tokens: number;
@@ -85,6 +94,10 @@ class CredentialState {
 
 const LANE_ORDER: Record<AsaasLane, number> = { critical: 0, standard: 1, background: 2 };
 const TWELVE_HOURS = 12 * 60 * 60 * 1000;
+const RESET_TOLERANCE_MS = 2_000;
+const RATE_LIMIT_OUTCOMES: ReadonlySet<AsaasErrorKind> = new Set<AsaasErrorKind>([
+  'RATE_LIMIT_CONCURRENCY', 'RATE_LIMIT_QUOTA', 'RATE_LIMIT_ENDPOINT', 'RATE_LIMIT_UNKNOWN', 'TEMPORARY_BLOCK',
+]);
 
 export type GovernorOutcome = {
   ok: boolean;
@@ -128,38 +141,29 @@ export class AsaasRateGovernor {
     this.restoreConcurrency(state, now);
     this.expireBlocks(state, now);
 
+    const isGet = method.toUpperCase() === 'GET';
     const block = this.activeBlock(state, route, now);
     if (block) {
+      // Sonda: só leitura crítica, só quando o prazo é estimado (o provedor
+      // não informou um prazo ou ele já passou) e no máximo uma por
+      // intervalo. Escritas nunca são usadas para sondar um limite.
       const probeAllowed =
         lane === 'critical' &&
+        isGet &&
+        now >= block.notBefore &&
         now - state.lastProbeAt >= this.config.criticalProbeIntervalMs;
       if (!probeAllowed) {
         state.suppressed++;
-        throw new LocalThrottleError(
-          block === state.accountBlock ? 'ACCOUNT_COOLDOWN' : 'ENDPOINT_COOLDOWN',
-          block.until,
-        );
+        throw this.blockError(state, block);
       }
-      // Uma única sonda por intervalo: verifica se o limite já foi liberado
-      // sem forçar volume contra um limite esgotado.
       state.lastProbeAt = now;
     }
 
     if (lane === 'background') {
-      const rl = state.rateLimit;
-      if (
-        rl?.remaining !== undefined &&
-        rl.resetAt !== undefined &&
-        rl.resetAt > now &&
-        rl.remaining <= Math.max(1, Math.floor((rl.limit ?? 0) * 0.1))
-      ) {
+      const reserve = this.quotaReserveError(state, now);
+      if (reserve) {
         state.suppressed++;
-        throw new LocalThrottleError('QUOTA_RESERVE', rl.resetAt);
-      }
-      if (this.localQuotaUsage(state, now) >= 0.6) {
-        // Reserva 40% da cota local estimada para fluxos críticos.
-        state.suppressed++;
-        throw new LocalThrottleError('QUOTA_RESERVE', state.windowStartedAt + TWELVE_HOURS);
+        throw reserve;
       }
       this.refillTokens(state, now);
       if (state.tokens < 1) {
@@ -170,7 +174,6 @@ export class AsaasRateGovernor {
       state.tokens -= 1;
     }
 
-    const isGet = method.toUpperCase() === 'GET';
     // Atende primeiro quem já está na fila (ex.: limite restaurado agora);
     // quem continuar esperando não é admissível, logo não há fura-fila.
     this.drain(state);
@@ -185,7 +188,7 @@ export class AsaasRateGovernor {
           reject(new LocalThrottleError('QUEUE_TIMEOUT', this.now()));
         }, this.config.maxWaitMs[lane]);
         timer.unref?.();
-        state.waiters.push({ lane, isGet, resolve, reject, timer });
+        state.waiters.push({ lane, isGet, route, resolve, reject, timer });
         state.waiters.sort((a, b) => LANE_ORDER[a.lane] - LANE_ORDER[b.lane]);
       });
     }
@@ -200,47 +203,56 @@ export class AsaasRateGovernor {
     };
   }
 
-  record(credential: string, label: string, route: string, outcome: GovernorOutcome): void {
+  /**
+   * Registra o resultado de uma requisição. startedAt é o instante em que ela
+   * foi enviada: respostas de requisições enviadas antes de um bloqueio (fora
+   * de ordem) não provam que o limite foi liberado.
+   */
+  record(
+    credential: string,
+    label: string,
+    route: string,
+    outcome: GovernorOutcome,
+    startedAt?: number,
+  ): void {
     const state = this.state(credential, label);
     const now = this.now();
-
-    if (outcome.rateLimit) {
-      state.rateLimit = {
-        limit: outcome.rateLimit.limit,
-        remaining: outcome.rateLimit.remaining,
-        resetAt:
-          outcome.rateLimit.resetSeconds !== undefined
-            ? now + outcome.rateLimit.resetSeconds * 1000
-            : undefined,
-        observedAt: now,
-      };
-    }
-
-    if (outcome.ok) {
-      if (state.consecutiveRateLimits > 0 || state.accountBlock || state.endpointBlocks.has(route)) {
-        const suppressed = state.suppressed;
-        state.accountBlock = undefined;
-        state.endpointBlocks.delete(route);
-        state.consecutiveRateLimits = 0;
-        state.suppressed = 0;
-        this.logger.log(
-          `Asaas rate limit recovered credential=${state.label} route=${route} suppressedRequests=${suppressed}`,
-        );
-      }
-      return;
-    }
-
-    const kind = outcome.kind;
+    const sentAt = startedAt ?? now;
     const resetMs =
       outcome.rateLimit?.resetSeconds !== undefined
         ? outcome.rateLimit.resetSeconds * 1000
         : undefined;
 
+    if (outcome.rateLimit) this.mergeRateLimit(state, outcome.rateLimit, resetMs, now);
+
+    if (outcome.ok) {
+      if (outcome.rateLimit?.remaining !== undefined && outcome.rateLimit.remaining <= 0 && resetMs) {
+        // O provedor informou que não resta saldo até o reset: a próxima
+        // requisição nesta rota seria um 429 certo.
+        this.setEndpointBlock(state, route, {
+          since: now,
+          until: now + resetMs,
+          notBefore: now + resetMs,
+          kind: 'RATE_LIMIT_ENDPOINT',
+        });
+        return;
+      }
+      this.recoverWithEvidence(state, route, sentAt, now);
+      return;
+    }
+
+    const kind = outcome.kind;
+    if (kind && RATE_LIMIT_OUTCOMES.has(kind)) state.lastRateLimitAt = now;
+
     if (kind === 'RATE_LIMIT_CONCURRENCY') {
       state.rateLimited429++;
+      // Respostas do mesmo lote (enviadas antes da última redução) não
+      // reduzem o limite de novo.
+      if (sentAt < state.lastConcurrencyReductionAt) return;
       const previous = state.getLimit;
       state.getLimit = Math.max(1, Math.floor(state.getLimit / 2));
       state.getLimitStepAt = now + 60_000;
+      state.lastConcurrencyReductionAt = now;
       if (previous !== state.getLimit) {
         this.logger.warn(
           `Asaas concurrency limit reached credential=${state.label}; local GET concurrency ${previous} -> ${state.getLimit}`,
@@ -252,12 +264,16 @@ export class AsaasRateGovernor {
     if (kind === 'RATE_LIMIT_QUOTA' || kind === 'TEMPORARY_BLOCK') {
       if (kind === 'RATE_LIMIT_QUOTA') state.rateLimited429++;
       state.consecutiveRateLimits++;
+      const providerWaitMs = kind === 'TEMPORARY_BLOCK' ? outcome.retryAfterMs : resetMs;
       const waitMs =
-        kind === 'TEMPORARY_BLOCK' && outcome.retryAfterMs !== undefined
-          ? outcome.retryAfterMs
-          : resetMs ?? this.backoff(state.consecutiveRateLimits, 60_000, 30 * 60_000);
-      const exact = kind === 'TEMPORARY_BLOCK' ? outcome.retryAfterMs !== undefined : resetMs !== undefined;
-      this.setAccountBlock(state, { until: now + waitMs, kind, exact });
+        providerWaitMs ?? this.backoff(state.consecutiveRateLimits, 60_000, 30 * 60_000);
+      this.setAccountBlock(state, {
+        since: now,
+        until: now + waitMs,
+        notBefore: providerWaitMs !== undefined ? now + providerWaitMs : 0,
+        kind,
+      });
+      this.drain(state);
       return;
     }
 
@@ -265,17 +281,74 @@ export class AsaasRateGovernor {
       state.rateLimited429++;
       state.consecutiveRateLimits++;
       const waitMs = resetMs ?? this.backoff(state.consecutiveRateLimits, 30_000, 10 * 60_000);
-      const until = now + waitMs;
-      const existing = state.endpointBlocks.get(route);
-      if (!existing || existing.until < until) {
-        state.endpointBlocks.set(route, { until, kind, exact: resetMs !== undefined });
-        if (!existing) {
-          this.logger.warn(
-            `Asaas rate limit kind=${kind} credential=${state.label} route=${route} pausedUntil=${new Date(until).toISOString()}`,
-          );
-        }
+      this.setEndpointBlock(state, route, {
+        since: now,
+        until: now + waitMs,
+        notBefore: resetMs !== undefined ? now + resetMs : 0,
+        kind,
+      });
+      this.drain(state);
+    }
+  }
+
+  /**
+   * Encerra bloqueios só com evidência: sucesso de uma requisição enviada
+   * depois do início do bloqueio (sonda), na mesma rota para bloqueio de
+   * endpoint, e nunca antes do prazo informado pelo provedor.
+   */
+  private recoverWithEvidence(state: CredentialState, route: string, sentAt: number, now: number) {
+    const proves = (block: Block) => sentAt >= block.since && now >= block.notBefore;
+    let recovered = false;
+    if (state.accountBlock && proves(state.accountBlock)) {
+      state.accountBlock = undefined;
+      recovered = true;
+    }
+    const endpoint = state.endpointBlocks.get(route);
+    if (endpoint && proves(endpoint)) {
+      state.endpointBlocks.delete(route);
+      recovered = true;
+    }
+    if (sentAt >= state.lastRateLimitAt) state.consecutiveRateLimits = 0;
+    if (recovered) {
+      const suppressed = state.suppressed;
+      state.suppressed = 0;
+      this.logger.log(
+        `Asaas rate limit recovered credential=${state.label} route=${route} suppressedRequests=${suppressed}`,
+      );
+    }
+  }
+
+  /**
+   * Respostas concorrentes podem chegar fora de ordem: dentro do mesmo ciclo
+   * de reset prevalece o menor saldo informado; um ciclo mais antigo não
+   * substitui o atual.
+   */
+  private mergeRateLimit(
+    state: CredentialState,
+    rateLimit: RateLimitSnapshot,
+    resetMs: number | undefined,
+    now: number,
+  ) {
+    const resetAt = resetMs !== undefined ? now + resetMs : undefined;
+    const previous = state.rateLimit;
+    const previousActive = previous?.resetAt !== undefined && previous.resetAt > now;
+    if (previousActive && resetAt !== undefined) {
+      if (resetAt < previous!.resetAt! - RESET_TOLERANCE_MS) return;
+      if (Math.abs(resetAt - previous!.resetAt!) <= RESET_TOLERANCE_MS) {
+        const remaining =
+          rateLimit.remaining !== undefined && previous!.remaining !== undefined
+            ? Math.min(rateLimit.remaining, previous!.remaining)
+            : rateLimit.remaining ?? previous!.remaining;
+        state.rateLimit = {
+          limit: rateLimit.limit ?? previous!.limit,
+          remaining,
+          resetAt: Math.max(resetAt, previous!.resetAt!),
+          observedAt: now,
+        };
+        return;
       }
     }
+    state.rateLimit = { limit: rateLimit.limit, remaining: rateLimit.remaining, resetAt, observedAt: now };
   }
 
   /** Requisições ainda permitidas à faixa background neste instante. */
@@ -312,6 +385,11 @@ export class AsaasRateGovernor {
           ? new Date(state.accountBlock.until).toISOString()
           : null,
         accountCooldownKind: state.accountBlock?.kind ?? null,
+        accountCooldownSource: state.accountBlock
+          ? state.accountBlock.notBefore
+            ? 'provider'
+            : 'backoff'
+          : null,
         endpointCooldowns: [...state.endpointBlocks.entries()].map(([route, block]) => ({
           route,
           until: new Date(block.until).toISOString(),
@@ -360,8 +438,25 @@ export class AsaasRateGovernor {
   }
 
   private drain(state: CredentialState) {
-    this.restoreConcurrency(state, this.now());
+    const now = this.now();
+    this.restoreConcurrency(state, now);
+    this.expireBlocks(state, now);
     for (const waiter of [...state.waiters]) {
+      // Quem esperava na fila é revalidado: um bloqueio surgido enquanto
+      // aguardava recusa a requisição sem chamada de rede (fila não sonda).
+      const block = this.activeBlock(state, waiter.route, now);
+      const refusal = block
+        ? this.blockError(state, block)
+        : waiter.lane === 'background'
+          ? this.quotaReserveError(state, now)
+          : undefined;
+      if (refusal) {
+        state.waiters = state.waiters.filter((w) => w !== waiter);
+        clearTimeout(waiter.timer);
+        state.suppressed++;
+        waiter.reject(refusal);
+        continue;
+      }
       if (!this.canAdmit(state, waiter.lane, waiter.isGet)) continue;
       state.waiters = state.waiters.filter((w) => w !== waiter);
       clearTimeout(waiter.timer);
@@ -409,15 +504,60 @@ export class AsaasRateGovernor {
     }
   }
 
+  /** Bloqueios sobrepostos nunca encurtam prazo nem perdem o prazo do provedor. */
+  private mergeBlock(existing: Block | undefined, block: Block): Block {
+    if (!existing) return block;
+    return {
+      since: Math.min(existing.since, block.since),
+      until: Math.max(existing.until, block.until),
+      notBefore: Math.max(existing.notBefore, block.notBefore),
+      kind: block.until >= existing.until ? block.kind : existing.kind,
+    };
+  }
+
   private setAccountBlock(state: CredentialState, block: Block) {
-    if (state.accountBlock && state.accountBlock.until >= block.until) return;
     const isNew = !state.accountBlock;
-    state.accountBlock = block;
+    state.accountBlock = this.mergeBlock(state.accountBlock, block);
     if (isNew) {
       this.logger.warn(
-        `Asaas account cooldown kind=${block.kind} credential=${state.label} pausedUntil=${new Date(block.until).toISOString()} source=${block.exact ? 'provider' : 'backoff'}`,
+        `Asaas account cooldown kind=${block.kind} credential=${state.label} pausedUntil=${new Date(block.until).toISOString()} source=${block.notBefore ? 'provider' : 'backoff'}`,
       );
     }
+  }
+
+  private setEndpointBlock(state: CredentialState, route: string, block: Block) {
+    const existing = state.endpointBlocks.get(route);
+    state.endpointBlocks.set(route, this.mergeBlock(existing, block));
+    if (!existing) {
+      this.logger.warn(
+        `Asaas rate limit kind=${block.kind} credential=${state.label} route=${route} pausedUntil=${new Date(block.until).toISOString()} source=${block.notBefore ? 'provider' : 'backoff'}`,
+      );
+    }
+  }
+
+  private blockError(state: CredentialState, block: Block): LocalThrottleError {
+    return new LocalThrottleError(
+      block === state.accountBlock ? 'ACCOUNT_COOLDOWN' : 'ENDPOINT_COOLDOWN',
+      block.until,
+    );
+  }
+
+  /** Reserva de cota para fluxos críticos (só a faixa background respeita). */
+  private quotaReserveError(state: CredentialState, now: number): LocalThrottleError | undefined {
+    const rl = state.rateLimit;
+    if (
+      rl?.remaining !== undefined &&
+      rl.resetAt !== undefined &&
+      rl.resetAt > now &&
+      rl.remaining <= Math.max(1, Math.floor((rl.limit ?? 0) * 0.1))
+    ) {
+      return new LocalThrottleError('QUOTA_RESERVE', rl.resetAt);
+    }
+    if (this.localQuotaUsage(state, now) >= 0.6) {
+      // Reserva 40% da cota local estimada para fluxos críticos.
+      return new LocalThrottleError('QUOTA_RESERVE', state.windowStartedAt + TWELVE_HOURS);
+    }
+    return undefined;
   }
 
   /** Backoff exponencial com jitter de ±20%. */

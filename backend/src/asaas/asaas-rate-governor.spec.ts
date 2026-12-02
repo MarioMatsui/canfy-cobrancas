@@ -50,17 +50,17 @@ describe('AsaasRateGovernor', () => {
     release();
   });
 
-  it('crítico faz no máximo uma sonda por intervalo durante o cooldown', async () => {
+  it('crítico faz no máximo uma sonda (GET) por intervalo durante o cooldown estimado', async () => {
     const governor = make();
     governor.record('k', 'main', '/payments', { ok: false, kind: 'RATE_LIMIT_QUOTA' });
 
-    const release = await governor.acquire('k', 'main', 'critical', 'POST', '/payments');
+    const release = await governor.acquire('k', 'main', 'critical', 'GET', '/payments/:id');
     release();
-    expect((await rejection(governor.acquire('k', 'main', 'critical', 'POST', '/payments'))).reason).toBe(
+    expect((await rejection(governor.acquire('k', 'main', 'critical', 'GET', '/payments/:id'))).reason).toBe(
       'ACCOUNT_COOLDOWN',
     );
     clock += DEFAULT_GOVERNOR_CONFIG.criticalProbeIntervalMs;
-    (await governor.acquire('k', 'main', 'critical', 'POST', '/payments'))();
+    (await governor.acquire('k', 'main', 'critical', 'GET', '/payments/:id'))();
   });
 
   it('sucesso da sonda encerra o cooldown', async () => {
@@ -194,6 +194,143 @@ describe('AsaasRateGovernor', () => {
     release();
     release();
     expect(governor.snapshot()[0].inFlightGet).toBe(0);
+  });
+});
+
+describe('AsaasRateGovernor: controles não podem ser contornados', () => {
+  let clock: number;
+  const now = () => clock;
+  const make = (overrides: Partial<GovernorConfig> = {}) =>
+    new AsaasRateGovernor({ ...DEFAULT_GOVERNOR_CONFIG, ...overrides }, now, () => 0.5);
+  const quota429 = { ok: false, kind: 'RATE_LIMIT_QUOTA' as const };
+
+  beforeEach(() => {
+    clock = Date.parse('2026-12-01T12:00:00Z');
+    jest.spyOn(Logger.prototype, 'log').mockImplementation(() => undefined);
+    jest.spyOn(Logger.prototype, 'warn').mockImplementation(() => undefined);
+  });
+  afterEach(() => jest.restoreAllMocks());
+
+  it('requisições na fila são recusadas quando um 429 de cota chega enquanto esperavam', async () => {
+    const governor = make({ maxConcurrentGet: 1 });
+    const inFlight = await governor.acquire('k', 'main', 'standard', 'GET', '/payments/:id');
+    const queued = governor.acquire('k', 'main', 'critical', 'GET', '/payments/:id');
+    const queuedBackground = governor.acquire('k', 'main', 'background', 'GET', '/payments');
+
+    governor.record('k', 'main', '/payments/:id', quota429, clock);
+    inFlight();
+
+    await expect(queued).rejects.toMatchObject({ reason: 'ACCOUNT_COOLDOWN' });
+    await expect(queuedBackground).rejects.toMatchObject({ reason: 'ACCOUNT_COOLDOWN' });
+    expect(governor.snapshot()[0].inFlightGet).toBe(0);
+  });
+
+  it('sucesso de requisição enviada antes do 429 (fora de ordem) não encerra o cooldown', async () => {
+    const governor = make();
+    const sentBefore = clock;
+    clock += 100;
+    governor.record('k', 'main', '/payments', quota429, clock);
+    clock += 50;
+    governor.record('k', 'main', '/payments/:id', { ok: true }, sentBefore);
+    // 4xx de negócio da mesma leva também não prova a liberação.
+    governor.record('k', 'main', '/customers', { ok: true, kind: 'VALIDATION' }, sentBefore);
+
+    expect(governor.cooldownUntil('k', 'main')).toBeGreaterThan(clock);
+    await expect(governor.acquire('k', 'main', 'background', 'GET', '/payments')).rejects.toMatchObject({
+      reason: 'ACCOUNT_COOLDOWN',
+    });
+  });
+
+  it('sonda enviada depois do bloqueio estimado encerra o cooldown', async () => {
+    const governor = make();
+    governor.record('k', 'main', '/payments', quota429, clock);
+    clock += 1_000;
+    const probeSentAt = clock;
+    (await governor.acquire('k', 'main', 'critical', 'GET', '/payments/:id'))();
+    governor.record('k', 'main', '/payments/:id', { ok: true }, probeSentAt);
+    expect(governor.cooldownUntil('k', 'main')).toBe(0);
+  });
+
+  it('prazo informado pelo provedor (Retry-After) não admite sonda nem é encerrado por sucesso', async () => {
+    const governor = make();
+    governor.record('k', 'main', '/r', { ok: false, kind: 'TEMPORARY_BLOCK', retryAfterMs: 120_000 }, clock);
+    clock += 30_000;
+    await expect(governor.acquire('k', 'main', 'critical', 'GET', '/payments/:id')).rejects.toMatchObject({
+      reason: 'ACCOUNT_COOLDOWN',
+    });
+    governor.record('k', 'main', '/r', { ok: true }, clock);
+    expect(governor.cooldownUntil('k', 'main')).toBe(clock + 90_000);
+
+    clock += 90_000;
+    (await governor.acquire('k', 'main', 'critical', 'GET', '/payments/:id'))();
+  });
+
+  it('prazo de RateLimit-Reset do 429 de cota não admite sonda antes do reset', async () => {
+    const governor = make();
+    governor.record('k', 'main', '/payments', {
+      ok: false, kind: 'RATE_LIMIT_QUOTA', rateLimit: { remaining: 0, resetSeconds: 300 },
+    }, clock);
+    clock += DEFAULT_GOVERNOR_CONFIG.criticalProbeIntervalMs * 2;
+    await expect(governor.acquire('k', 'main', 'critical', 'GET', '/payments/:id')).rejects.toMatchObject({
+      reason: 'ACCOUNT_COOLDOWN',
+    });
+  });
+
+  it('escrita crítica nunca é usada como sonda durante o cooldown', async () => {
+    const governor = make();
+    governor.record('k', 'main', '/payments', quota429, clock);
+    clock += DEFAULT_GOVERNOR_CONFIG.criticalProbeIntervalMs;
+    await expect(governor.acquire('k', 'main', 'critical', 'POST', '/payments')).rejects.toMatchObject({
+      reason: 'ACCOUNT_COOLDOWN',
+    });
+    await expect(governor.acquire('k', 'main', 'critical', 'DELETE', '/payments/:id')).rejects.toMatchObject({
+      reason: 'ACCOUNT_COOLDOWN',
+    });
+  });
+
+  it('sucesso em outra rota não encerra o bloqueio de endpoint', async () => {
+    const governor = make();
+    governor.record('k', 'main', '/payments/:id/pixQrCode', { ok: false, kind: 'RATE_LIMIT_ENDPOINT' }, clock);
+    clock += 1_000;
+    governor.record('k', 'main', '/payments/:id', { ok: true }, clock);
+    expect(governor.cooldownUntil('k', 'main', '/payments/:id/pixQrCode')).toBeGreaterThan(clock);
+  });
+
+  it('RateLimit-Remaining 0 em resposta de sucesso bloqueia a rota até o reset, inclusive para o crítico', async () => {
+    const governor = make();
+    governor.record('k', 'main', '/payments', {
+      ok: true, rateLimit: { limit: 100, remaining: 0, resetSeconds: 40 },
+    }, clock);
+    await expect(governor.acquire('k', 'main', 'critical', 'GET', '/payments')).rejects.toMatchObject({
+      reason: 'ENDPOINT_COOLDOWN',
+    });
+    (await governor.acquire('k', 'main', 'critical', 'GET', '/customers'))();
+    clock += 40_000;
+    (await governor.acquire('k', 'main', 'critical', 'GET', '/payments'))();
+  });
+
+  it('cabeçalho antigo que chega depois não aumenta o saldo restante', async () => {
+    const governor = make();
+    governor.record('k', 'main', '/r', { ok: true, rateLimit: { limit: 1000, remaining: 50, resetSeconds: 600 } }, clock);
+    clock += 500;
+    governor.record('k', 'main', '/r', { ok: true, rateLimit: { limit: 1000, remaining: 900, resetSeconds: 600 } }, clock - 1_000);
+    expect(governor.snapshot()[0].lastRateLimitHeaders?.remaining).toBe(50);
+    await expect(governor.acquire('k', 'main', 'background', 'GET', '/r')).rejects.toMatchObject({
+      reason: 'QUOTA_RESERVE',
+    });
+  });
+
+  it('rajada de 429 de concorrência do mesmo lote reduz o limite uma única vez', () => {
+    const governor = make({ maxConcurrentGet: 8 });
+    const batchSentAt = clock;
+    clock += 200;
+    for (let i = 0; i < 4; i++) {
+      governor.record('k', 'main', '/r', { ok: false, kind: 'RATE_LIMIT_CONCURRENCY' }, batchSentAt);
+    }
+    expect(governor.snapshot()[0].getConcurrencyLimit).toBe(4);
+    clock += 100;
+    governor.record('k', 'main', '/r', { ok: false, kind: 'RATE_LIMIT_CONCURRENCY' }, clock);
+    expect(governor.snapshot()[0].getConcurrencyLimit).toBe(2);
   });
 });
 
