@@ -35,6 +35,16 @@ import {
   getInstallmentMembers,
   memberPaid,
 } from './installment-reconciliation';
+import {
+  applyPaymentState,
+  recordStateEvent,
+  syncOrderStatus,
+} from '../payments-domain/payment-state.writer';
+import { classifyProviderPaymentStatus } from '../payments-domain/payment-transitions';
+import {
+  clearSplitRestriction,
+  recordSplitRestriction,
+} from '../payments-domain/split-restrictions';
 
 const PUBLIC_TOKEN_V4 =
   /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
@@ -48,6 +58,19 @@ const PAID_PAYMENT_STATUSES = new Set<PaymentStatus>([
   PaymentStatus.CONFIRMED,
   PaymentStatus.RECEIVED,
 ]);
+
+/** Prefixo das tentativas cujo POST /payments teve resultado incerto. */
+const OUTCOME_UNKNOWN_PREFIX = 'ASAAS_OUTCOME_UNKNOWN_';
+/** Mesmo caso, já consultado no Asaas pelo externalReference sem encontrar. */
+const OUTCOME_CHECKED_PREFIX = 'ASAAS_OUTCOME_NOT_FOUND_';
+/** Só consideramos "não criada" uma tentativa incerta depois desta janela. */
+const OUTCOME_SETTLE_MS = 10 * 60_000;
+/** Máximo de tentativas incertas consultadas por início de pagamento. */
+const MAX_RECOVERY_CANDIDATES = 2;
+
+/** Cache curto do QR Code Pix para o polling público (12 s no checkout). */
+const PIX_CACHE_TTL_MS = 2 * 60_000;
+const PIX_CACHE_MAX_ENTRIES = 2_000;
 
 const PUBLIC_CHARGE_SELECT = {
   publicToken: true,
@@ -152,6 +175,7 @@ const START_CHARGE_SELECT = {
       pixQrCode: true,
       pixCopyPaste: true,
       dueDate: true,
+      failureReason: true,
       createdAt: true,
     },
     orderBy: { createdAt: 'desc' as const },
@@ -190,9 +214,13 @@ type StartOutcome =
   | { kind: 'success'; response: PublicPaymentStartResponseDto }
   | { kind: 'provider_error' };
 
+type PixData = { encodedImage: string; payload: string; expirationDate?: string };
+
 @Injectable()
 export class PublicCheckoutService {
   private readonly logger = new Logger(PublicCheckoutService.name);
+  private readonly pixCache = new Map<string, { data: PixData; expiresAt: number }>();
+  private readonly pixInFlight = new Map<string, Promise<PixData | null>>();
 
   constructor(
     private readonly prisma: PrismaService,
@@ -249,10 +277,7 @@ export class PublicCheckoutService {
             PAID_PAYMENT_STATUSES.has(payment.status),
           );
           if (alreadyPaid) {
-            await tx.charge.update({
-              where: { id: charge.id },
-              data: { orderStatus: 'PAID', status: alreadyPaid.status },
-            });
+            await syncOrderStatus(tx, charge.id, { source: 'CHECKOUT', reference: 'start' });
             return { kind: 'success', response: { orderStatus: 'PAID' } };
           }
 
@@ -289,25 +314,27 @@ export class PublicCheckoutService {
           // Antes de criar a alternativa, reconciliamos o estado remoto para
           // evitar abrir uma segunda cobrança quando a primeira acabou de ser paga.
           for (const payment of activePayments) {
-            const paidWhileSelectingAlternative =
-              await this.reconcileAlternativePaymentBeforeStart(
-                tx,
-                charge,
-                payment,
-              );
-            if (paidWhileSelectingAlternative) {
+            const alternative = await this.reconcileAlternativePaymentBeforeStart(
+              tx,
+              charge,
+              payment,
+            );
+            if (alternative === 'PAID') {
               return { kind: 'success', response: { orderStatus: 'PAID' } };
+            }
+            if (alternative === 'UNRESOLVED') {
+              return { kind: 'provider_error' };
             }
           }
 
-          const recovered = await this.recoverFailedProviderPayment(
+          const resolved = await this.resolveUncertainAttempts(
             tx,
             charge,
             billingType,
             dto.method,
           );
-          if (recovered) {
-            return recovered;
+          if (resolved) {
+            return resolved;
           }
 
           const paymentId = randomUUID();
@@ -325,6 +352,8 @@ export class PublicCheckoutService {
             },
           });
 
+          let paymentPostAttempted = false;
+          let splitWalletIds: string[] = [];
           try {
             if (!charge.customer) {
               throw new Error('CUSTOMER_NOT_LINKED');
@@ -340,6 +369,8 @@ export class PublicCheckoutService {
               installments,
             );
 
+            splitWalletIds = this.splitWalletIds(providerPayload);
+            paymentPostAttempted = true;
             const remote = await this.asaas.post<AsaasPayment>('/payments', providerPayload);
             if (!remote?.id) {
               throw new Error('PROVIDER_PAYMENT_ID_MISSING');
@@ -360,9 +391,15 @@ export class PublicCheckoutService {
                 providerInstallmentId: remote.installment ?? null,
                 invoiceUrl: remote.invoiceUrl ?? null,
                 bankSlipUrl: remote.bankSlipUrl ?? null,
-                status: this.paymentStatusFromProvider(remote.status),
+                // Pago já na criação: a transição para pago (com paidAt e
+                // auditoria) é feita por markPaid logo adiante.
+                status: this.isProviderPaid(remote.status)
+                  ? PaymentStatus.PENDING
+                  : this.paymentStatusFromProvider(remote.status),
               },
             });
+            // O Asaas aceitou o split para estas wallets: restrição anterior encerrada.
+            await clearSplitRestriction(tx, splitWalletIds);
 
             await tx.charge.update({
               where: { id: charge.id },
@@ -384,6 +421,7 @@ export class PublicCheckoutService {
               pixQrCode: null,
               pixCopyPaste: null,
               dueDate,
+              failureReason: null,
               createdAt: new Date(),
             };
 
@@ -397,11 +435,12 @@ export class PublicCheckoutService {
               throw error;
             }
 
-            const failureReason = this.providerFailureReason(error);
+            const failureReason = this.providerFailureReason(error, paymentPostAttempted);
             this.logger.warn(
               'Falha do provedor ao iniciar uma tentativa de pagamento: ' +
                 failureReason,
             );
+            await this.recordRestrictionEvidence(tx, error, splitWalletIds);
             await tx.payment.update({
               where: { id: paymentId },
               data: {
@@ -454,7 +493,7 @@ export class PublicCheckoutService {
       try {
         const recovered = await this.findProviderPayment(payment.id);
         if (recovered?.id) {
-          const recoveredPayment = await this.attachRecoveredPayment(tx, payment, recovered);
+          const recoveredPayment = await this.attachRecoveredPayment(tx, charge.id, payment, recovered);
           await tx.charge.update({
             where: { id: charge.id },
             data: { orderStatus: 'PENDING_PAYMENT', status: recovered.status || 'PENDING' },
@@ -464,9 +503,13 @@ export class PublicCheckoutService {
 
         // Uma tentativa PENDING sem providerPaymentId pode ser resíduo de uma
         // chamada interrompida. Primeiro tentamos reconciliar pelo
-        // externalReference. Se não existir no Asaas, encerramos esta tentativa
-        // local; o próximo POST criará uma nova tentativa auditável pelo caminho
-        // normal, que possui compensação para falha de persistência.
+        // externalReference. Ausência logo após a tentativa não prova
+        // inexistência: dentro da janela de acomodação nada é encerrado nem
+        // criado. Depois dela, encerramos esta tentativa local; o próximo POST
+        // criará uma nova tentativa auditável pelo caminho normal.
+        if (!this.outcomeSettled(payment.createdAt)) {
+          return { kind: 'provider_error' };
+        }
         await tx.payment.update({
           where: { id: payment.id },
           data: {
@@ -556,6 +599,11 @@ export class PublicCheckoutService {
         if (!pix?.encodedImage || !pix?.payload) {
           return { kind: 'provider_error' };
         }
+        this.rememberPix(payment.providerPaymentId, {
+          encodedImage: pix.encodedImage,
+          payload: pix.payload,
+          ...(pix.expirationDate ? { expirationDate: pix.expirationDate } : {}),
+        });
         await tx.payment.update({
           where: { id: payment.id },
           data: {
@@ -619,12 +667,16 @@ export class PublicCheckoutService {
     tx: Prisma.TransactionClient,
     charge: StartChargeRecord,
     payment: StartPaymentRecord,
-  ): Promise<boolean> {
+  ): Promise<'PAID' | 'OPEN' | 'UNRESOLVED'> {
     let current = payment;
 
     if (!current.providerPaymentId) {
       const recovered = await this.findProviderPayment(current.id);
       if (!recovered?.id) {
+        if (!this.outcomeSettled(current.createdAt)) {
+          // Resultado ainda indeterminado: não abre outro método agora.
+          return 'UNRESOLVED';
+        }
         await tx.payment.update({
           where: { id: current.id },
           data: {
@@ -632,14 +684,14 @@ export class PublicCheckoutService {
             failureReason: 'PROVIDER_PAYMENT_NOT_FOUND',
           },
         });
-        return false;
+        return 'OPEN';
       }
-      current = await this.attachRecoveredPayment(tx, current, recovered);
+      current = await this.attachRecoveredPayment(tx, charge.id, current, recovered);
       if (this.isProviderPaid(recovered.status)) {
         await this.markPaid(tx, charge.id, current.id, recovered.status);
-        return true;
+        return 'PAID';
       }
-      return false;
+      return 'OPEN';
     }
 
     const remote = await this.asaas.get<AsaasPayment>(
@@ -647,36 +699,116 @@ export class PublicCheckoutService {
     );
     if (this.isProviderPaid(remote.status)) {
       await this.markPaid(tx, charge.id, current.id, remote.status);
-      return true;
+      return 'PAID';
     }
 
     // PENDING/OVERDUE do outro método permanece intacto e reutilizável.
-    return false;
+    return 'OPEN';
   }
 
-  private async recoverFailedProviderPayment(
+  /**
+   * Resolve tentativas anteriores cujo POST /payments teve resultado incerto
+   * (timeout, rede, 5xx, resposta inválida), de qualquer método, antes de
+   * criar uma cobrança nova. O Asaas não documenta chave de idempotência para
+   * POST /payments; o mecanismo suportado é o externalReference
+   * (canfy-payment-<id>) consultado em GET /payments e enviado nos webhooks.
+   * Ausência na listagem logo após a falha não prova inexistência: dentro da
+   * janela de acomodação a tentativa continua pendente e nenhuma cobrança nova
+   * é criada.
+   *
+   * Devolve um desfecho (pago, retomada, erro) ou null quando é seguro criar.
+   */
+  private async resolveUncertainAttempts(
     tx: Prisma.TransactionClient,
     charge: StartChargeRecord,
     billingType: string,
     method: PublicPaymentMethod,
   ): Promise<StartOutcome | null> {
-    const failed = charge.payments.find(
+    // charge.payments vem do mais recente para o mais antigo. Recusas
+    // definitivas (4xx) e recusas locais não geram consulta.
+    const uncertain = charge.payments.filter(
       (payment) =>
-        payment.billingType === billingType &&
         payment.status === PaymentStatus.FAILED &&
-        !payment.providerPaymentId,
+        !payment.providerPaymentId &&
+        this.isAmbiguousFailure(payment.failureReason),
     );
-    if (!failed) return null;
+    if (uncertain.length === 0) return null;
 
-    let remote: AsaasPayment | null;
-    try {
-      remote = await this.findProviderPayment(failed.id);
-    } catch {
+    let unresolved = uncertain.length > MAX_RECOVERY_CANDIDATES;
+    for (const failed of uncertain.slice(0, MAX_RECOVERY_CANDIDATES)) {
+      let remote: AsaasPayment | null;
+      try {
+        remote = await this.findProviderPayment(failed.id);
+      } catch {
+        return { kind: 'provider_error' };
+      }
+
+      if (!remote?.id) {
+        if (!this.outcomeSettled(failed.createdAt)) {
+          unresolved = true;
+          continue;
+        }
+        // Consultado depois da janela de acomodação e inexistente no Asaas:
+        // não será consultado de novo. O motivo original é preservado.
+        await tx.payment.update({
+          where: { id: failed.id },
+          data: {
+            failureReason: (
+              OUTCOME_CHECKED_PREFIX +
+              (failed.failureReason ?? '').replace(OUTCOME_UNKNOWN_PREFIX, '')
+            ).slice(0, 255),
+          },
+        });
+        continue;
+      }
+
+      const category = classifyProviderPaymentStatus(remote.status).category;
+      if (category === 'PAID') {
+        return this.adoptRecoveredPayment(tx, charge, failed, remote, method);
+      }
+      if (category === 'OPEN' || category === 'OVERDUE') {
+        if (failed.billingType === billingType) {
+          return this.adoptRecoveredPayment(tx, charge, failed, remote, method);
+        }
+        // Outro método aberto: passa a ser uma alternativa ativa, como as
+        // demais (cancelada se outro método for pago).
+        await this.attachRecoveredPayment(tx, charge.id, failed, remote);
+        continue;
+      }
+      if (category === 'REFUNDED') {
+        await this.attachRecoveredPayment(tx, charge.id, failed, remote);
+        continue;
+      }
+      // Estorno/chargeback em andamento ou recebimento fora do fluxo: exige
+      // revisão (reconcile CLI); nenhuma cobrança nova é criada.
+      this.logger.warn(
+        `Tentativa incerta encontrada no Asaas em situação que exige revisão (status ${remote.status}); nova cobrança não criada.`,
+      );
       return { kind: 'provider_error' };
     }
-    if (!remote?.id) return null;
 
-    const recovered = await this.attachRecoveredPayment(tx, failed, remote);
+    if (unresolved) {
+      this.logger.warn(
+        'Tentativa anterior com resultado incerto ainda não confirmada no Asaas; nova cobrança não criada.',
+      );
+      return { kind: 'provider_error' };
+    }
+    return null;
+  }
+
+  /** Janela após a qual a ausência no Asaas encerra uma tentativa incerta. */
+  private outcomeSettled(createdAt: Date): boolean {
+    return Date.now() - createdAt.getTime() >= OUTCOME_SETTLE_MS;
+  }
+
+  private async adoptRecoveredPayment(
+    tx: Prisma.TransactionClient,
+    charge: StartChargeRecord,
+    failed: StartPaymentRecord,
+    remote: AsaasPayment,
+    method: PublicPaymentMethod,
+  ): Promise<StartOutcome> {
+    const recovered = await this.attachRecoveredPayment(tx, charge.id, failed, remote);
     if (this.isProviderPaid(remote.status)) {
       await this.markPaid(tx, charge.id, failed.id, remote.status);
       return { kind: 'success', response: { orderStatus: 'PAID' } };
@@ -691,10 +823,13 @@ export class PublicCheckoutService {
 
   private async attachRecoveredPayment(
     tx: Prisma.TransactionClient,
+    chargeId: string,
     payment: StartPaymentRecord,
     remote: AsaasPayment,
   ): Promise<StartPaymentRecord> {
     const status = this.paymentStatusFromProvider(remote.status);
+    // Status pago é aplicado por markPaid (guardas, paidAt e auditoria).
+    const paid = this.isProviderPaid(remote.status);
     await tx.payment.update({
       where: { id: payment.id },
       data: {
@@ -702,10 +837,21 @@ export class PublicCheckoutService {
         providerInstallmentId: remote.installment ?? null,
         invoiceUrl: remote.invoiceUrl ?? null,
         bankSlipUrl: remote.bankSlipUrl ?? null,
-        status,
-        failureReason: null,
+        ...(paid ? {} : { status, failureReason: null }),
       },
     });
+    if (!paid && status !== payment.status) {
+      await recordStateEvent(tx, {
+        entity: 'PAYMENT',
+        entityId: payment.id,
+        paymentId: payment.id,
+        chargeId,
+        fromStatus: payment.status,
+        toStatus: status,
+        source: 'CHECKOUT',
+        reference: 'recovered-by-external-reference',
+      });
+    }
     return {
       ...payment,
       providerPaymentId: remote.id,
@@ -882,19 +1028,14 @@ export class PublicCheckoutService {
       providerStatus === 'RECEIVED' || providerStatus === PaymentStatus.RECEIVED
         ? PaymentStatus.RECEIVED
         : PaymentStatus.CONFIRMED;
-    await tx.payment.update({
-      where: { id: paymentId },
-      data: {
-        status,
-        paidAt: new Date(),
-      },
-    });
-    await tx.charge.update({
-      where: { id: chargeId },
-      data: {
-        orderStatus: 'PAID',
-        status,
-      },
+    // Mesmas guardas do webhook/sync: não rebaixa RECEIVED para CONFIRMED,
+    // preserva o paidAt original e recalcula o pedido a partir dos pagamentos.
+    await applyPaymentState(tx, {
+      paymentId,
+      target: status,
+      mode: 'SNAPSHOT',
+      source: 'CHECKOUT',
+      reference: 'checkout',
     });
 
     // Se o cliente deixou Pix e cartão abertos, somente o método vencedor
@@ -926,10 +1067,7 @@ export class PublicCheckoutService {
 
     for (const alternative of alternatives) {
       if (!alternative.providerPaymentId) {
-        await tx.payment.update({
-          where: { id: alternative.id },
-          data: { status: PaymentStatus.CANCELLED },
-        });
+        await this.applyAlternativeState(tx, alternative.id, PaymentStatus.CANCELLED);
         continue;
       }
 
@@ -947,9 +1085,7 @@ export class PublicCheckoutService {
           await cancelUnpaidInstallmentGroup(
             this.asaas, alternative.providerInstallmentId, alternative.installments,
           );
-          await tx.payment.update({
-            where: { id: alternative.id }, data: { status: PaymentStatus.CANCELLED },
-          });
+          await this.applyAlternativeState(tx, alternative.id, PaymentStatus.CANCELLED);
           continue;
         }
         const remote = await this.asaas.get<AsaasPayment>(
@@ -961,13 +1097,7 @@ export class PublicCheckoutService {
             remote.status === 'RECEIVED'
               ? PaymentStatus.RECEIVED
               : PaymentStatus.CONFIRMED;
-          await tx.payment.update({
-            where: { id: alternative.id },
-            data: {
-              status: alternativeStatus,
-              paidAt: new Date(),
-            },
-          });
+          await this.applyAlternativeState(tx, alternative.id, alternativeStatus);
           this.logger.error(
             'Mais de um método da mesma cobrança foi pago antes da conciliação.',
           );
@@ -975,10 +1105,7 @@ export class PublicCheckoutService {
         }
 
         if (remote.status === 'REFUNDED') {
-          await tx.payment.update({
-            where: { id: alternative.id },
-            data: { status: PaymentStatus.REFUNDED },
-          });
+          await this.applyAlternativeState(tx, alternative.id, PaymentStatus.REFUNDED);
           continue;
         }
 
@@ -991,16 +1118,89 @@ export class PublicCheckoutService {
             '/payments/' + encodeURIComponent(alternative.providerPaymentId),
           );
         }
-        await tx.payment.update({
-          where: { id: alternative.id },
-          data: { status: PaymentStatus.CANCELLED },
-        });
+        await this.applyAlternativeState(tx, alternative.id, PaymentStatus.CANCELLED);
       } catch {
         this.logger.error(
           'Falha ao encerrar método alternativo depois da confirmação do pagamento.',
         );
       }
     }
+  }
+
+  /**
+   * QR Code Pix para leituras públicas (polling do checkout a cada 12 s).
+   * Cache de 2 min (limitado à expiração informada pelo Asaas) e uma única
+   * consulta em andamento por cobrança. Em falha, usa o que está no banco.
+   */
+  private async readPix(providerPaymentId: string): Promise<PixData | null> {
+    const cached = this.pixCache.get(providerPaymentId);
+    if (cached && cached.expiresAt > Date.now()) return cached.data;
+
+    const pending = this.pixInFlight.get(providerPaymentId);
+    if (pending) return pending;
+
+    const request = this.asaas
+      .runInLane('standard', () =>
+        this.asaas.get<AsaasPixQrCode>(
+          '/payments/' + encodeURIComponent(providerPaymentId) + '/pixQrCode',
+        ),
+      )
+      .then((pix) => {
+        if (!pix?.encodedImage || !pix?.payload) return null;
+        const data: PixData = {
+          encodedImage: pix.encodedImage,
+          payload: pix.payload,
+          ...(pix.expirationDate ? { expirationDate: pix.expirationDate } : {}),
+        };
+        this.rememberPix(providerPaymentId, data);
+        return data;
+      })
+      .catch(() => {
+        this.logger.warn(
+          'Não foi possível atualizar os dados Pix durante uma leitura pública.',
+        );
+        return null;
+      })
+      .finally(() => {
+        this.pixInFlight.delete(providerPaymentId);
+      });
+    this.pixInFlight.set(providerPaymentId, request);
+    return request;
+  }
+
+  private rememberPix(providerPaymentId: string, data: PixData): void {
+    const now = Date.now();
+    let expiresAt = now + PIX_CACHE_TTL_MS;
+    const expiration = data.expirationDate ? Date.parse(data.expirationDate) : NaN;
+    if (Number.isFinite(expiration)) expiresAt = Math.min(expiresAt, expiration);
+    if (expiresAt <= now) {
+      this.pixCache.delete(providerPaymentId);
+      return;
+    }
+    if (this.pixCache.size >= PIX_CACHE_MAX_ENTRIES && !this.pixCache.has(providerPaymentId)) {
+      for (const [key, entry] of this.pixCache) {
+        if (entry.expiresAt <= now) this.pixCache.delete(key);
+      }
+      if (this.pixCache.size >= PIX_CACHE_MAX_ENTRIES) {
+        const oldest = this.pixCache.keys().next().value;
+        if (oldest !== undefined) this.pixCache.delete(oldest);
+      }
+    }
+    this.pixCache.set(providerPaymentId, { data, expiresAt });
+  }
+
+  private async applyAlternativeState(
+    tx: Prisma.TransactionClient,
+    paymentId: string,
+    target: PaymentStatus,
+  ): Promise<void> {
+    await applyPaymentState(tx, {
+      paymentId,
+      target,
+      mode: 'SNAPSHOT',
+      source: 'CHECKOUT',
+      reference: 'alternative-after-paid',
+    });
   }
 
   private async orderStatusAfterAttemptStops(
@@ -1114,17 +1314,11 @@ export class PublicCheckoutService {
       let pixCopyPaste = payment.pixCopyPaste;
 
       if (payment.billingType === 'PIX' && payment.providerPaymentId) {
-        try {
-          const pix = await this.asaas.get<AsaasPixQrCode>(
-            '/payments/' + encodeURIComponent(payment.providerPaymentId) + '/pixQrCode',
-          );
-          pixQrCode = pix.encodedImage ?? pixQrCode;
-          pixCopyPaste = pix.payload ?? pixCopyPaste;
-          pixExpirationDate = pix.expirationDate ?? undefined;
-        } catch {
-          this.logger.warn(
-            'Não foi possível atualizar os dados Pix durante uma leitura pública.',
-          );
+        const pix = await this.readPix(payment.providerPaymentId);
+        if (pix) {
+          pixQrCode = pix.encodedImage;
+          pixCopyPaste = pix.payload;
+          pixExpirationDate = pix.expirationDate;
         }
       }
 
@@ -1292,14 +1486,38 @@ export class PublicCheckoutService {
     }
   }
 
-  private providerFailureReason(error: unknown): string {
+  /**
+   * Motivo gravado em payments.failure_reason (interno; nunca exibido ao
+   * paciente). Formatos:
+   * - ASAAS_OUTCOME_UNKNOWN_<HTTP_5xx|TIMEOUT|NETWORK|INVALID_RESPONSE|LOCAL>:
+   *   o POST /payments pode ter criado a cobrança; elegível à recuperação.
+   * - ASAAS_HTTP_<4xx>[_CÓDIGOS][_RESTRIÇÃO]: recusa definitiva do Asaas,
+   *   ex.: ASAAS_HTTP_400_INVALID_ACTION_SPLIT_WALLET_BLOCKED.
+   * - ASAAS_PRE_PAYMENT_<...>: falhou antes do POST /payments (ex.: cliente).
+   * - ASAAS_<KIND>: não enviado (ex.: LOCAL_THROTTLED).
+   * - LOCAL_<CÓDIGO>: pré-condição local (ex.: CUSTOMER_NOT_LINKED).
+   */
+  private providerFailureReason(error: unknown, paymentPostAttempted: boolean): string {
     if (!(error instanceof AsaasApiException)) {
-      return 'PROVIDER_REQUEST_FAILED';
+      if (paymentPostAttempted) return OUTCOME_UNKNOWN_PREFIX + 'LOCAL';
+      const code =
+        error instanceof Error && /^[A-Z][A-Z0-9_]{2,60}$/.test(error.message)
+          ? error.message
+          : 'ERROR';
+      return 'LOCAL_' + code;
     }
 
-    const status = error.providerStatus
-      ? 'HTTP_' + error.providerStatus
-      : 'TRANSPORT';
+    const status =
+      error.providerStatus !== undefined ? 'HTTP_' + error.providerStatus : error.kind;
+    if (paymentPostAttempted && error.outcomeUnknown) {
+      return (OUTCOME_UNKNOWN_PREFIX + status).slice(0, 255);
+    }
+    const definitive = error.providerStatus !== undefined && error.providerStatus < 500;
+    if (!definitive) {
+      return ((paymentPostAttempted ? 'ASAAS_' : 'ASAAS_PRE_PAYMENT_') + status).slice(0, 255);
+    }
+
+    const restriction = error.details.financialRestriction;
     const codes = error.errorCodes
       .slice(0, 3)
       .map((code) =>
@@ -1310,11 +1528,55 @@ export class PublicCheckoutService {
       )
       .filter(Boolean);
 
+    const base = 'ASAAS_' + status + (codes.length > 0 ? '_' + codes.join('_') : '');
     return (
-      'ASAAS_' +
-      status +
-      (codes.length > 0 ? '_' + codes.join('_') : '')
+      restriction && !base.includes(restriction) ? base + '_' + restriction : base
     ).slice(0, 255);
+  }
+
+  /** Falhas anteriores ao deploy (TRANSPORT/5xx) continuam elegíveis. */
+  private isAmbiguousFailure(reason: string | null): boolean {
+    if (!reason) return false;
+    return (
+      reason.startsWith(OUTCOME_UNKNOWN_PREFIX) ||
+      reason === 'ASAAS_TRANSPORT' ||
+      reason === 'PROVIDER_REQUEST_FAILED' ||
+      /^ASAAS_HTTP_5\d\d(_|$)/.test(reason)
+    );
+  }
+
+  private splitWalletIds(payload: Record<string, unknown>): string[] {
+    const split = Array.isArray(payload.split) ? payload.split : [];
+    return split
+      .map((row) => (row as { walletId?: unknown }).walletId)
+      .filter((walletId): walletId is string => typeof walletId === 'string' && walletId.length > 0);
+  }
+
+  /**
+   * Registra a restrição de recebimento somente para wallets que o próprio
+   * Asaas citou na recusa e que estavam nesta cobrança. Sem citação, nada é
+   * inferido: o motivo fica no failureReason para análise.
+   */
+  private async recordRestrictionEvidence(
+    tx: Prisma.TransactionClient,
+    error: unknown,
+    payloadWalletIds: string[],
+  ): Promise<void> {
+    if (!(error instanceof AsaasApiException)) return;
+    const restriction = error.details.financialRestriction;
+    if (!restriction) return;
+    const inPayload = new Set(payloadWalletIds.map((walletId) => walletId.toLowerCase()));
+    const cited = (error.details.walletIds ?? []).filter((walletId) =>
+      inPayload.has(walletId.toLowerCase()),
+    );
+    if (cited.length === 0) {
+      this.logger.warn(
+        `Recusa de split classificada como ${restriction} sem wallet identificada pelo Asaas; ` +
+          `destinatários nesta cobrança: ${payloadWalletIds.length}.`,
+      );
+      return;
+    }
+    await recordSplitRestriction(tx, cited, restriction);
   }
 
   private publicProviderError(): ServiceUnavailableException {

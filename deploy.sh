@@ -3,6 +3,16 @@ set -e
 
 echo "=== Deploy AsaasSplit ==="
 
+# Este script sobe a stack Docker COMPLETA (backend, frontend, nginx...). Na
+# arquitetura atual (PM2 no host + Redis no Docker) ele duplicaria serviços e
+# recriaria o Redis sem a porta usada pelo backend. Nesse caso use
+# scripts/deploy-pm2.sh. Para forçar a stack Docker completa: ./deploy.sh --full-docker
+if [ "${1:-}" != "--full-docker" ] && command -v pm2 >/dev/null 2>&1 && pm2 describe mario-backend >/dev/null 2>&1; then
+  echo "ERRO: backend em execução no PM2 (mario-backend). Use scripts/deploy-pm2.sh."
+  echo "Para forçar a stack Docker completa: ./deploy.sh --full-docker"
+  exit 1
+fi
+
 # Check env file
 if [ ! -f .env.production ]; then
   echo "ERRO: .env.production não encontrado!"

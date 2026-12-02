@@ -4,6 +4,7 @@ import { WebhooksService } from './webhooks.service';
 import { WebhooksController } from './webhooks.controller';
 import { WebhooksProcessor } from './webhooks.processor';
 import { WebhookRegistrationService } from './webhook-registration.service';
+import { WebhookInboxService } from './webhook-inbox.service';
 import { AsaasModule } from '../../asaas/asaas.module';
 
 @Module({
@@ -18,6 +19,8 @@ import { AsaasModule } from '../../asaas/asaas.module';
     WebhooksService,
     WebhooksProcessor,
     WebhookRegistrationService,
+    WebhookInboxService,
   ],
+  exports: [WebhookInboxService, WebhookRegistrationService],
 })
 export class WebhooksModule {}

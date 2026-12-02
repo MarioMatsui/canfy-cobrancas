@@ -1,25 +1,59 @@
 import { ForbiddenException, Injectable, Logger } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
-import { InjectQueue } from '@nestjs/bull';
-import { Queue } from 'bull';
+import { Prisma } from '@prisma/client';
 import { PrismaService } from '../../common/prisma/prisma.service';
 import * as crypto from 'crypto';
+import { WebhookInboxService } from './webhook-inbox.service';
 
 export interface AsaasWebhookPayload {
   id?: string;
   event: string;
+  dateCreated?: string;
   payment?: {
     id: string;
     installment?: string | null;
     status: string;
     value: number;
+    netValue?: number;
     customer: string;
     billingType: string;
+    paymentLink?: string | null;
+    externalReference?: string | null;
+    deleted?: boolean;
+    split?: Array<{
+      id?: string;
+      walletId?: string;
+      fixedValue?: number;
+      percentualValue?: number;
+      totalValue?: number;
+      status?: string;
+      cancellationReason?: string | null;
+      refusalReason?: string | null;
+    }>;
   };
+  additionalInfo?: { splitId?: string } & Record<string, unknown>;
 }
 
-export interface QueuedAsaasWebhookPayload extends AsaasWebhookPayload {
-  webhookLogId: string;
+/** Estrutura mínima de um evento: id do evento (quando houver) e nome. */
+export function isValidPayload(payload: unknown): payload is AsaasWebhookPayload {
+  if (!payload || typeof payload !== 'object' || Array.isArray(payload)) return false;
+  const value = payload as Record<string, unknown>;
+  if (typeof value.event !== 'string' || !/^[A-Z0-9_]{3,80}$/.test(value.event)) return false;
+  if (value.id !== undefined && (typeof value.id !== 'string' || value.id.length > 200)) return false;
+  if (value.payment !== undefined && value.payment !== null) {
+    const payment = value.payment as Record<string, unknown>;
+    if (typeof payment !== 'object' || typeof payment.id !== 'string' || !payment.id) return false;
+  }
+  return true;
+}
+
+function toJson(payload: unknown): Prisma.InputJsonValue {
+  try {
+    const value = JSON.parse(JSON.stringify(payload ?? null));
+    return value === null ? {} : value;
+  } catch {
+    return {};
+  }
 }
 
 @Injectable()
@@ -30,7 +64,7 @@ export class WebhooksService {
   constructor(
     private prisma: PrismaService,
     private configService: ConfigService,
-    @InjectQueue('webhooks') private webhooksQueue: Queue,
+    private inbox: WebhookInboxService,
   ) {
     this.webhookSecret = this.configService.get<string>('WEBHOOK_SECRET', '');
   }
@@ -52,10 +86,24 @@ export class WebhooksService {
     }
   }
 
+  /**
+   * Recebimento durável: o evento é gravado no PostgreSQL antes da resposta.
+   * O despacho para a fila é tentado com timeout curto e nunca segura a
+   * resposta ao Asaas (que espera no máximo 10 s). Sem Redis, o evento fica
+   * no banco e o relay o processa quando a fila voltar.
+   */
   async handleWebhook(payload: AsaasWebhookPayload, token: string | undefined) {
     this.validateToken(token);
 
-    const payment = payload.payment?.id
+    const valid = isValidPayload(payload);
+    const rawId =
+      payload && typeof payload === 'object'
+        ? (payload as { id?: unknown }).id
+        : undefined;
+    const providerEventId =
+      typeof rawId === 'string' && rawId.length > 0 && rawId.length <= 200 ? rawId : null;
+
+    const payment = valid && payload.payment?.id
       ? await this.prisma.payment.findFirst({
           where: { provider: 'ASAAS', providerPaymentId: payload.payment.id },
           select: { id: true },
@@ -67,10 +115,13 @@ export class WebhooksService {
       log = await this.prisma.webhookLog.create({
         data: {
           provider: 'ASAAS',
-          providerEventId: payload.id ?? null,
-          event: payload.event,
-          payload: JSON.parse(JSON.stringify(payload)),
-          status: 'RECEIVED',
+          providerEventId,
+          event: valid ? payload.event : 'INVALID_PAYLOAD',
+          payload: toJson(payload),
+          // Payload autenticado mas sem estrutura mínima: guardado para
+          // análise, sem processamento.
+          status: valid ? 'RECEIVED' : 'FAILED',
+          errorMessage: valid ? null : 'PERMANENT:INVALID_PAYLOAD',
           paymentId: payment?.id ?? null,
         },
         select: { id: true },
@@ -81,17 +132,17 @@ export class WebhooksService {
           ? String((error as { code?: unknown }).code)
           : '';
 
-      if (payload.id && code === 'P2002') {
+      if (providerEventId && code === 'P2002') {
         const existing = await this.prisma.webhookLog.findUnique({
-          where: { providerEventId: payload.id },
-          select: { id: true, status: true },
+          where: { providerEventId },
+          select: { id: true, status: true, attempts: true },
         });
 
-        // Se a primeira entrega persistiu no banco, mas falhou antes de entrar
-        // na fila, uma repetição do mesmo evento precisa tentar enfileirar de
-        // novo. O jobId estável impede duas execuções simultâneas.
-        if (existing && existing.status !== 'PROCESSED') {
-          await this.enqueueWebhook(payload, existing.id);
+        // Se a primeira entrega persistiu no banco, mas não chegou a ser
+        // processada, a repetição tenta despachar de novo. O claim no banco
+        // impede duas execuções simultâneas do mesmo evento.
+        if (existing && existing.status === 'RECEIVED') {
+          await this.inbox.enqueue(existing.id, existing.attempts);
         }
 
         this.logger.log('Webhook duplicado recebido com idempotência.');
@@ -100,9 +151,17 @@ export class WebhooksService {
       throw error;
     }
 
-    await this.enqueueWebhook(payload, log.id);
+    if (!valid) {
+      this.logger.warn('Webhook autenticado com estrutura inválida armazenado sem processamento.');
+      return { received: true };
+    }
 
-    this.logger.log('Webhook recebido e enfileirado: ' + payload.event);
+    const dispatched = await this.inbox.enqueue(log.id, 0);
+    this.logger.log(
+      dispatched
+        ? 'Webhook recebido e enfileirado: ' + payload.event
+        : 'Webhook recebido e armazenado; fila indisponível, será processado pelo relay: ' + payload.event,
+    );
     return { received: true };
   }
 
@@ -118,25 +177,5 @@ export class WebhooksService {
       this.prisma.webhookLog.count(),
     ]);
     return { data, total, page, limit };
-  }
-
-  private async enqueueWebhook(
-    payload: AsaasWebhookPayload,
-    webhookLogId: string,
-  ): Promise<void> {
-    const queuedPayload: QueuedAsaasWebhookPayload = {
-      ...payload,
-      webhookLogId,
-    };
-
-    await this.webhooksQueue.add('process', queuedPayload, {
-      jobId: payload.id
-        ? 'asaas:' + payload.id
-        : 'asaas-log:' + webhookLogId,
-      attempts: 3,
-      backoff: { type: 'exponential', delay: 5000 },
-      removeOnComplete: true,
-      removeOnFail: true,
-    });
   }
 }

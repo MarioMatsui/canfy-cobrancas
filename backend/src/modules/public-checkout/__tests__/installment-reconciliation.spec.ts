@@ -14,10 +14,7 @@ const four = [
 
 function setup() {
   const tx = {
-    paymentInstallment: { upsert: jest.fn().mockResolvedValue({}) },
-    payment: { update: jest.fn().mockResolvedValue({}) },
     charge: { update: jest.fn().mockResolvedValue({}) },
-    splitResult: { upsert: jest.fn().mockResolvedValue({}) },
   };
   const prisma: any = {
     payment: {
@@ -49,39 +46,8 @@ function setup() {
 }
 
 describe('Conciliação de parcelas da Asaas', () => {
-  it('não confirma a venda quando só uma das quatro parcelas está confirmada', async () => {
-    const { tx, prisma, asaas } = setup();
-    expect(await reconcileInstallmentGroup(prisma, asaas, 'payment-1')).toBe('PENDING');
-    expect(tx.paymentInstallment.upsert).toHaveBeenCalledTimes(4);
-    expect(tx.payment.update).toHaveBeenCalledWith(
-      expect.objectContaining({ data: { status: PaymentStatus.PENDING } }),
-    );
-    expect(tx.charge.update).not.toHaveBeenCalledWith(
-      expect.objectContaining({ data: expect.objectContaining({ orderStatus: 'PAID' }) }),
-    );
-    expect(tx.splitResult.upsert).not.toHaveBeenCalled();
-  });
-
-  it('confirma uma única venda depois de conciliar todas as parcelas e mantém split total', async () => {
-    const { tx, prisma, asaas } = setup();
-    asaas.get.mockResolvedValue({
-      data: four.map((member) => ({ ...member, status: 'CONFIRMED' })),
-    });
-    expect(await reconcileInstallmentGroup(prisma, asaas, 'payment-1')).toBe('PAID');
-    expect(tx.charge.update).toHaveBeenCalledWith(
-      expect.objectContaining({ data: expect.objectContaining({ orderStatus: 'PAID' }) }),
-    );
-    expect(tx.splitResult.upsert).toHaveBeenCalledWith(
-      expect.objectContaining({
-        create: expect.objectContaining({
-          receiverSubaccountId: 'supplier-1',
-          value: money('1187.37'),
-          status: 'PENDING',
-        }),
-      }),
-    );
-    expect(tx.paymentInstallment.upsert).toHaveBeenCalledTimes(4);
-  });
+  // Cenários que gravam no banco (confirmação parcial/total, split agregado)
+  // rodam contra PostgreSQL real em test-integration/payment-flows.int-spec.ts.
 
   it('falha sem alterar o pedido quando o grupo retornado está incompleto', async () => {
     const { tx, prisma, asaas } = setup();

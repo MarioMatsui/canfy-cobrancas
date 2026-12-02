@@ -1,0 +1,57 @@
+name: Asaas integration — PostgreSQL + Redis
+on:
+  pull_request:
+    branches: [master]
+permissions:
+  contents: read
+jobs:
+  integration:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: testpassword
+          POSTGRES_DB: canfy_integration_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres -d canfy_integration_test"
+          --health-interval 10s --health-timeout 5s --health-retries 10
+      redis:
+        image: redis:7-alpine
+        ports:
+          - 6379:6379
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 10s --health-timeout 5s --health-retries 10
+    defaults:
+      run:
+        working-directory: backend
+    env:
+      # O harness recusa bancos cujo nome não termine em _test.
+      DATABASE_URL: postgresql://postgres:testpassword@localhost:5432/canfy_integration_test?schema=public
+      INTEGRATION_DATABASE_URL: postgresql://postgres:testpassword@localhost:5432/canfy_integration_test?schema=public
+      INTEGRATION_REDIS_URL: redis://localhost:6379
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+          cache-dependency-path: backend/package-lock.json
+      - run: npm ci
+      - run: npx prisma generate
+      - name: Apply complete migration history
+        run: npx prisma migrate deploy
+      - name: Check schema drift after migrations
+        run: npx prisma migrate diff --from-url "$DATABASE_URL" --to-schema-datamodel prisma/schema.prisma --exit-code
+      - name: Integration tests (real PostgreSQL and Redis; Asaas simulated, no network)
+        run: npm run test:integration
+      - name: Deploy script tests (stubs; no Docker, PM2 or network)
+        working-directory: .
+        run: |
+          bash -n scripts/deploy-pm2.sh
+          bash scripts/tests/deploy-pm2.test.sh

@@ -1,6 +1,20 @@
-import { PaymentStatus, Prisma } from '@prisma/client';
+import { Logger } from '@nestjs/common';
+import { PaymentStatus } from '@prisma/client';
 import { AsaasService } from '../../asaas/asaas.service';
 import { PrismaService } from '../../common/prisma/prisma.service';
+import {
+  StateContext,
+  applyPaymentState,
+  lockCharge,
+  recordStateEvent,
+  writeSplitResults,
+} from '../payments-domain/payment-state.writer';
+import {
+  clearSplitRestriction,
+  recordSplitRestriction,
+} from '../payments-domain/split-restrictions';
+
+const logger = new Logger('InstallmentReconciliation');
 
 export type AsaasInstallmentMember = {
   id: string;
@@ -9,7 +23,14 @@ export type AsaasInstallmentMember = {
   status?: string;
   value?: number;
   netValue?: number;
-  split?: Array<{ walletId?: string; totalValue?: number; status?: string }>;
+  split?: Array<{
+    id?: string;
+    walletId?: string;
+    totalValue?: number;
+    status?: string;
+    cancellationReason?: string | null;
+    refusalReason?: string | null;
+  }>;
 };
 
 type MemberList = { data?: AsaasInstallmentMember[]; hasMore?: boolean };
@@ -69,11 +90,16 @@ function localStatus(status?: string): PaymentStatus {
   return PaymentStatus.PENDING;
 }
 
-/** Shared by webhook and periodic sync. Idempotent for repeated notifications. */
+/**
+ * Shared by webhook, periodic sync and reconciliation. Idempotent for
+ * repeated notifications. All state changes go through the shared
+ * transition rules (payments-domain) under the order lock.
+ */
 export async function reconcileInstallmentGroup(
   prisma: PrismaService,
   asaas: AsaasService,
   localPaymentId: string,
+  ctx: StateContext = { source: 'SYNC' },
 ): Promise<'PAID' | 'PENDING' | 'REFUNDED'> {
   const payment = await prisma.payment.findUnique({
     where: { id: localPaymentId },
@@ -99,110 +125,90 @@ export async function reconcileInstallmentGroup(
   const allRefunded = members.every((member) => member.status === 'REFUNDED');
   const anyOverdue = members.some((member) => member.status === 'OVERDUE');
 
-  // PaymentInstallment holds each remote ID, allowing auditing any parcel individually.
   await prisma.$transaction(async (tx) => {
+    await lockCharge(tx, payment.chargeId);
+
+    // PaymentInstallment holds each remote ID, allowing auditing any parcel individually.
     for (const [index, member] of members.entries()) {
       const installmentNumber = member.installmentNumber ?? index + 1;
-      await tx.paymentInstallment.upsert({
+      const status = localStatus(member.status);
+      const existing = await tx.paymentInstallment.findUnique({
+        where: { providerPaymentId: member.id },
+        select: { id: true, status: true },
+      });
+      const row = await tx.paymentInstallment.upsert({
         where: { providerPaymentId: member.id },
         create: {
           paymentId: payment.id,
           providerPaymentId: member.id,
           installmentNumber,
           amount: member.value!,
-          status: localStatus(member.status),
+          status,
         },
-        update: { status: localStatus(member.status), amount: member.value! },
+        update: { status, amount: member.value! },
       });
+      if (existing?.status !== status) {
+        await recordStateEvent(tx, {
+          entity: 'INSTALLMENT',
+          entityId: row.id,
+          paymentId: payment.id,
+          chargeId: payment.chargeId,
+          fromStatus: existing?.status ?? null,
+          toStatus: status,
+          ...ctx,
+        });
+      }
     }
+
+    const current = await tx.payment.findUniqueOrThrow({
+      where: { id: payment.id },
+      select: { status: true },
+    });
 
     if (allPaid) {
       const netValues = members.map((member) => member.netValue);
       const netValue = netValues.every((value) => typeof value === 'number')
-        ? netValues.reduce<number>((sum, value) => sum + (value ?? 0), 0)
+        ? Math.round(netValues.reduce<number>((sum, value) => sum + (value ?? 0), 0) * 100) / 100
         : undefined;
-      const status = members.every((member) => member.status === 'RECEIVED')
-        ? PaymentStatus.RECEIVED : PaymentStatus.CONFIRMED;
-      await tx.payment.update({
-        where: { id: payment.id },
-        data: {
-          status, paidAt: payment.paidAt ?? new Date(), failureReason: null,
-          ...(netValue !== undefined ? { netValue } : {}),
-        },
+      await applyPaymentState(tx, {
+        paymentId: payment.id,
+        target: members.every((member) => member.status === 'RECEIVED')
+          ? PaymentStatus.RECEIVED : PaymentStatus.CONFIRMED,
+        mode: 'SNAPSHOT',
+        netValue,
+        ...ctx,
       });
-      await tx.charge.update({
-        where: { id: payment.chargeId },
-        data: {
-          orderStatus: 'PAID', status,
-          ...(netValue !== undefined ? { netValue } : {}),
-        },
+      // Uma subconta pode receber mais de um ChargeSplit (vários produtos):
+      // o writer consolida por destinatário. COMPLETED só quando o split de
+      // todas as parcelas estiver liquidado (DONE).
+      const splitOutcome = await writeSplitResults(tx, {
+        chargeId: payment.chargeId,
+        paymentId: payment.id,
+        chargeSplits: payment.charge.splits,
+        providerSplits: members.flatMap((member) => member.split ?? []),
+        expectedRowsPerRecipient: members.length,
+        mode: 'SNAPSHOT',
+        ...ctx,
       });
-
-      // Uma subconta pode receber mais de um ChargeSplit (vários produtos).
-      // Consolide antes de gravar o resultado da VENDA inteira.
-      const totalsByRecipient = new Map<string, {
-        walletId: string;
-        locked: Prisma.Decimal;
-        percentage: Prisma.Decimal | null;
-        rows: number;
-      }>();
-      for (const split of payment.charge.splits) {
-        const walletId = split.subaccount.walletId;
-        if (!walletId) continue;
-        const current = totalsByRecipient.get(split.subaccountId);
-        const splitValue = new Prisma.Decimal(split.calculatedValue ?? split.fixedValue ?? 0);
-        totalsByRecipient.set(split.subaccountId, {
-          walletId,
-          locked: (current?.locked ?? new Prisma.Decimal(0)).add(splitValue),
-          percentage: current ? null : split.percentage,
-          rows: (current?.rows ?? 0) + 1,
-        });
-      }
-      for (const [recipientId, details] of totalsByRecipient) {
-        const providerSplits = members
-          .map((member) => member.split?.find((row) => row.walletId === details.walletId))
-          .filter((row): row is NonNullable<typeof row> => row != null);
-        const fullyObserved = providerSplits.length === members.length &&
-          providerSplits.every((row) => typeof row.totalValue === 'number');
-        const aggregate = fullyObserved
-          ? providerSplits.reduce((sum, row) => sum + (row.totalValue ?? 0), 0)
-          : Number(details.locked);
-        const fullySettled = fullyObserved && providerSplits.every(
-          (row) => row.status === 'DONE' || row.status === 'COMPLETED',
-        );
-        await tx.splitResult.upsert({
-          where: {
-            paymentId_receiverSubaccountId: {
-              paymentId: payment.id, receiverSubaccountId: recipientId,
-            },
-          },
-          create: {
-            chargeId: payment.chargeId,
-            paymentId: payment.id,
-            receiverSubaccountId: recipientId,
-            value: new Prisma.Decimal(aggregate).toDecimalPlaces(2),
-            fixedValue: details.locked.toDecimalPlaces(2),
-            percentage: details.rows === 1 ? details.percentage : null,
-            status: fullySettled ? 'COMPLETED' : 'PENDING',
-          },
-          update: {
-            value: new Prisma.Decimal(aggregate).toDecimalPlaces(2),
-            status: fullySettled ? 'COMPLETED' : 'PENDING',
-          },
-        });
+      await clearSplitRestriction(tx, splitOutcome.completedWalletIds);
+      if (splitOutcome.unableWalletIds.length > 0) {
+        await recordSplitRestriction(tx, splitOutcome.unableWalletIds, 'WALLET_UNABLE_TO_RECEIVE');
       }
     } else if (allRefunded) {
-      await tx.payment.update({ where: { id: payment.id }, data: { status: PaymentStatus.REFUNDED } });
-      await tx.charge.update({
-        where: { id: payment.chargeId }, data: { orderStatus: 'REFUNDED', status: 'REFUNDED' },
+      await applyPaymentState(tx, {
+        paymentId: payment.id, target: PaymentStatus.REFUNDED, mode: 'SNAPSHOT', ...ctx,
       });
-    } else if (payment.charge.orderStatus !== 'PAID') {
+    } else if (current.status === PaymentStatus.CONFIRMED || current.status === PaymentStatus.RECEIVED) {
+      // Grupo já liquidado localmente e agora parcialmente estornado/contestado
+      // no Asaas: não reabre a venda automaticamente.
+      logger.warn('Parcelamento pago com parcela fora do estado pago no Asaas; revisão manual.');
+    } else {
       // Partial confirmation is not sufficient to release the sale.
-      const status = anyOverdue ? PaymentStatus.OVERDUE : PaymentStatus.PENDING;
-      await tx.payment.update({ where: { id: payment.id }, data: { status } });
-      await tx.charge.update({
-        where: { id: payment.chargeId },
-        data: { orderStatus: 'PENDING_PAYMENT', status },
+      await applyPaymentState(tx, {
+        paymentId: payment.id,
+        target: anyOverdue ? PaymentStatus.OVERDUE : PaymentStatus.PENDING,
+        mode: 'SNAPSHOT',
+        ...ctx,
       });
     }
   });
