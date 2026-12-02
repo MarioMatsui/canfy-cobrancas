@@ -177,7 +177,9 @@ if [ "${SKIP_DB_BACKUP:-0}" != "1" ]; then
   mkdir -p "$BACKUP_DIR"
   chmod 700 "$BACKUP_DIR"
   BACKUP_FILE="$BACKUP_DIR/canfy-$(date -u +%Y%m%dT%H%M%SZ)-${BASE_COMMIT:0:7}.dump"
-  # DATABASE_URL lido do backend/.env sem ser exibido. Parâmetros próprios do
+  # DATABASE_URL lido do backend/.env sem ser exibido (uma DATABASE_URL já
+  # exportada no shell tem precedência, como no prisma migrate deploy, então o
+  # dump e as migrations usam o mesmo banco). Parâmetros próprios do
   # Prisma (ex.: ?schema=public) são removidos: o pg_dump (libpq) recusa a URL
   # inteira com "invalid URI query parameter". Sem --schema, o dump inclui
   # todos os schemas do banco.

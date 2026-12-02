@@ -132,7 +132,8 @@ setup_repo() {
 run_deploy() {
   (
     cd "$WORK/server"
-    env PATH="$STUBS:$PATH" CALLS="$WORK/calls" PM2_STATE="$WORK/pm2" HOME="$WORK" \
+    # DATABASE_URL do ambiente (ex.: CI) teria precedência sobre backend/.env.
+    env -u DATABASE_URL PATH="$STUBS:$PATH" CALLS="$WORK/calls" PM2_STATE="$WORK/pm2" HOME="$WORK" \
       REDIS_HOST_PORT="$REDIS_PORT" SKIP_DB_BACKUP=1 READY_ATTEMPTS=2 READY_INTERVAL=0 \
       "$@" bash scripts/deploy-pm2.sh
   ) >"$WORK/out" 2>&1
