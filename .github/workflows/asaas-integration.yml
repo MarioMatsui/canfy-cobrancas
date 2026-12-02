@@ -50,3 +50,8 @@ jobs:
         run: npx prisma migrate diff --from-url "$DATABASE_URL" --to-schema-datamodel prisma/schema.prisma --exit-code
       - name: Integration tests (real PostgreSQL and Redis; Asaas simulated, no network)
         run: npm run test:integration
+      - name: Deploy script tests (stubs; no Docker, PM2 or network)
+        working-directory: .
+        run: |
+          bash -n scripts/deploy-pm2.sh
+          bash scripts/tests/deploy-pm2.test.sh

@@ -299,6 +299,8 @@ scripts/deploy-pm2.sh
 ```
 
 Detalhes, verificação pós-deploy e rollback: [docs/operacao-asaas.md](docs/operacao-asaas.md).
+**Primeira atualização** da VPS que ainda roda o backend em `start:dev` (sem este script): siga a
+seção 3.0 desse documento — o backend precisa ser parado antes do `git merge`.
 Procedimento manual equivalente (sem o ajuste do Redis):
 
 ```bash

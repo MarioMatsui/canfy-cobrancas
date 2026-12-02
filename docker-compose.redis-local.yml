@@ -5,10 +5,11 @@
 # Publica o Redis SOMENTE no loopback do host, na porta usada pelo backend
 # (REDIS_PORT=6381 em backend/.env). O contêiner e o volume de dados são os
 # mesmos já usados em produção (asaas_split_redis / <projeto>_redis_data):
-# o scripts/deploy-pm2.sh executa com o mesmo nome de projeto do contêiner
-# existente, então nenhum dado é apagado nem duplicado.
+# o scripts/deploy-pm2.sh não toca um contêiner já conforme e, quando precisa
+# recriá-lo, exige o projeto do volume (canfy-cobrancas) e grava um snapshot
+# antes — nenhum dado é apagado nem duplicado.
 #
-#   docker compose -p <projeto> -f docker-compose.redis-local.yml up -d redis
+#   docker compose -p canfy-cobrancas -f docker-compose.redis-local.yml up -d redis
 services:
   redis:
     image: redis:7-alpine
