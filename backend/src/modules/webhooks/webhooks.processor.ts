@@ -8,6 +8,7 @@ import { nextProviderCheckAt } from '../payments-domain/check-schedule';
 import {
   StateContext,
   applyPaymentState,
+  lockCharge,
   recordStateEvent,
   writeSplitResults,
 } from '../payments-domain/payment-state.writer';
@@ -47,6 +48,10 @@ const NO_STATE_CHANGE_EVENTS = new Set([
   'PAYMENT_DUNNING_REQUESTED', 'PAYMENT_DUNNING_RECEIVED', 'PAYMENT_BANK_SLIP_VIEWED',
   'PAYMENT_BANK_SLIP_CANCELLED', 'PAYMENT_CHECKOUT_VIEWED',
 ]);
+
+/** externalReference gravado pelo checkout no POST /payments. */
+const CANFY_EXTERNAL_REFERENCE =
+  /^canfy-payment-([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$/i;
 
 const CHARGEBACK_EVENTS = new Set([
   'PAYMENT_CHARGEBACK_REQUESTED', 'PAYMENT_CHARGEBACK_DISPUTE',
@@ -95,6 +100,12 @@ export class WebhooksProcessor {
       this.logger.warn('Evento sem cobrança associada: ' + event);
       return 'IGNORED';
     }
+
+    // Tentativa do checkout cujo POST teve resultado incerto: o Asaas criou a
+    // cobrança, mas o id não chegou a ser gravado. O externalReference do
+    // evento identifica a tentativa local; vinculá-la antes do roteamento faz
+    // os caminhos normais (inclusive parcelamentos) a encontrarem.
+    await this.linkByExternalReference(payment, ctx);
 
     // Events may refer to any member of the group, not only the first ID.
     // Never mark an installment sale paid from one PAYMENT_CONFIRMED.
@@ -415,6 +426,60 @@ export class WebhooksProcessor {
     if (result.unableWalletIds.length > 0) {
       await recordSplitRestriction(tx, result.unableWalletIds, 'WALLET_UNABLE_TO_RECEIVE');
     }
+  }
+
+  private async linkByExternalReference(payment: WebhookPayment, ctx: StateContext) {
+    const match = CANFY_EXTERNAL_REFERENCE.exec(payment.externalReference ?? '');
+    if (!match) return;
+    const alreadyLinked = await this.prisma.payment.findFirst({
+      where: { provider: 'ASAAS', providerPaymentId: payment.id },
+      select: { id: true },
+    });
+    if (alreadyLinked) return;
+    const attempt = await this.prisma.payment.findUnique({
+      where: { id: match[1] },
+      select: { id: true, chargeId: true },
+    });
+    if (!attempt) return;
+
+    await this.prisma.$transaction(async (tx) => {
+      await lockCharge(tx, attempt.chargeId);
+      const current = await tx.payment.findUnique({
+        where: { id: attempt.id },
+        select: { provider: true, providerPaymentId: true, status: true },
+      });
+      if (
+        !current ||
+        current.provider !== 'ASAAS' ||
+        current.providerPaymentId !== null ||
+        (current.status !== PaymentStatus.FAILED && current.status !== PaymentStatus.PENDING)
+      ) {
+        return;
+      }
+      // Linha de base aberta; o status real vem do handler do evento (GET).
+      await tx.payment.update({
+        where: { id: attempt.id },
+        data: {
+          providerPaymentId: payment.id,
+          providerInstallmentId: payment.installment ?? null,
+          status: PaymentStatus.PENDING,
+          failureReason: null,
+        },
+      });
+      await recordStateEvent(tx, {
+        entity: 'PAYMENT',
+        entityId: attempt.id,
+        paymentId: attempt.id,
+        chargeId: attempt.chargeId,
+        fromStatus: current.status,
+        toStatus: PaymentStatus.PENDING,
+        source: ctx.source,
+        reference: 'linked-by-external-reference ' + (ctx.reference ?? ''),
+      });
+      this.logger.warn(
+        'Tentativa do checkout com resultado incerto vinculada pelo externalReference do webhook.',
+      );
+    });
   }
 
   private findPayment(providerPaymentId: string) {

@@ -18,6 +18,7 @@ export interface AsaasWebhookPayload {
     customer: string;
     billingType: string;
     paymentLink?: string | null;
+    externalReference?: string | null;
     deleted?: boolean;
     split?: Array<{
       id?: string;

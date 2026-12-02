@@ -40,6 +40,7 @@ import {
   recordStateEvent,
   syncOrderStatus,
 } from '../payments-domain/payment-state.writer';
+import { classifyProviderPaymentStatus } from '../payments-domain/payment-transitions';
 import {
   clearSplitRestriction,
   recordSplitRestriction,
@@ -313,25 +314,27 @@ export class PublicCheckoutService {
           // Antes de criar a alternativa, reconciliamos o estado remoto para
           // evitar abrir uma segunda cobrança quando a primeira acabou de ser paga.
           for (const payment of activePayments) {
-            const paidWhileSelectingAlternative =
-              await this.reconcileAlternativePaymentBeforeStart(
-                tx,
-                charge,
-                payment,
-              );
-            if (paidWhileSelectingAlternative) {
+            const alternative = await this.reconcileAlternativePaymentBeforeStart(
+              tx,
+              charge,
+              payment,
+            );
+            if (alternative === 'PAID') {
               return { kind: 'success', response: { orderStatus: 'PAID' } };
+            }
+            if (alternative === 'UNRESOLVED') {
+              return { kind: 'provider_error' };
             }
           }
 
-          const recovered = await this.recoverFailedProviderPayment(
+          const resolved = await this.resolveUncertainAttempts(
             tx,
             charge,
             billingType,
             dto.method,
           );
-          if (recovered) {
-            return recovered;
+          if (resolved) {
+            return resolved;
           }
 
           const paymentId = randomUUID();
@@ -500,9 +503,13 @@ export class PublicCheckoutService {
 
         // Uma tentativa PENDING sem providerPaymentId pode ser resíduo de uma
         // chamada interrompida. Primeiro tentamos reconciliar pelo
-        // externalReference. Se não existir no Asaas, encerramos esta tentativa
-        // local; o próximo POST criará uma nova tentativa auditável pelo caminho
-        // normal, que possui compensação para falha de persistência.
+        // externalReference. Ausência logo após a tentativa não prova
+        // inexistência: dentro da janela de acomodação nada é encerrado nem
+        // criado. Depois dela, encerramos esta tentativa local; o próximo POST
+        // criará uma nova tentativa auditável pelo caminho normal.
+        if (!this.outcomeSettled(payment.createdAt)) {
+          return { kind: 'provider_error' };
+        }
         await tx.payment.update({
           where: { id: payment.id },
           data: {
@@ -660,12 +667,16 @@ export class PublicCheckoutService {
     tx: Prisma.TransactionClient,
     charge: StartChargeRecord,
     payment: StartPaymentRecord,
-  ): Promise<boolean> {
+  ): Promise<'PAID' | 'OPEN' | 'UNRESOLVED'> {
     let current = payment;
 
     if (!current.providerPaymentId) {
       const recovered = await this.findProviderPayment(current.id);
       if (!recovered?.id) {
+        if (!this.outcomeSettled(current.createdAt)) {
+          // Resultado ainda indeterminado: não abre outro método agora.
+          return 'UNRESOLVED';
+        }
         await tx.payment.update({
           where: { id: current.id },
           data: {
@@ -673,14 +684,14 @@ export class PublicCheckoutService {
             failureReason: 'PROVIDER_PAYMENT_NOT_FOUND',
           },
         });
-        return false;
+        return 'OPEN';
       }
       current = await this.attachRecoveredPayment(tx, charge.id, current, recovered);
       if (this.isProviderPaid(recovered.status)) {
         await this.markPaid(tx, charge.id, current.id, recovered.status);
-        return true;
+        return 'PAID';
       }
-      return false;
+      return 'OPEN';
     }
 
     const remote = await this.asaas.get<AsaasPayment>(
@@ -688,43 +699,55 @@ export class PublicCheckoutService {
     );
     if (this.isProviderPaid(remote.status)) {
       await this.markPaid(tx, charge.id, current.id, remote.status);
-      return true;
+      return 'PAID';
     }
 
     // PENDING/OVERDUE do outro método permanece intacto e reutilizável.
-    return false;
+    return 'OPEN';
   }
 
-  private async recoverFailedProviderPayment(
+  /**
+   * Resolve tentativas anteriores cujo POST /payments teve resultado incerto
+   * (timeout, rede, 5xx, resposta inválida), de qualquer método, antes de
+   * criar uma cobrança nova. O Asaas não documenta chave de idempotência para
+   * POST /payments; o mecanismo suportado é o externalReference
+   * (canfy-payment-<id>) consultado em GET /payments e enviado nos webhooks.
+   * Ausência na listagem logo após a falha não prova inexistência: dentro da
+   * janela de acomodação a tentativa continua pendente e nenhuma cobrança nova
+   * é criada.
+   *
+   * Devolve um desfecho (pago, retomada, erro) ou null quando é seguro criar.
+   */
+  private async resolveUncertainAttempts(
     tx: Prisma.TransactionClient,
     charge: StartChargeRecord,
     billingType: string,
     method: PublicPaymentMethod,
   ): Promise<StartOutcome | null> {
-    // Só tentativas cujo POST teve resultado incerto podem existir no Asaas.
-    // Recusas definitivas (4xx) não geram consulta. charge.payments vem do
-    // mais recente para o mais antigo.
-    const candidates = charge.payments
-      .filter(
-        (payment) =>
-          payment.billingType === billingType &&
-          payment.status === PaymentStatus.FAILED &&
-          !payment.providerPaymentId &&
-          this.isAmbiguousFailure(payment.failureReason),
-      )
-      .slice(0, MAX_RECOVERY_CANDIDATES);
+    // charge.payments vem do mais recente para o mais antigo. Recusas
+    // definitivas (4xx) e recusas locais não geram consulta.
+    const uncertain = charge.payments.filter(
+      (payment) =>
+        payment.status === PaymentStatus.FAILED &&
+        !payment.providerPaymentId &&
+        this.isAmbiguousFailure(payment.failureReason),
+    );
+    if (uncertain.length === 0) return null;
 
-    for (const failed of candidates) {
+    let unresolved = uncertain.length > MAX_RECOVERY_CANDIDATES;
+    for (const failed of uncertain.slice(0, MAX_RECOVERY_CANDIDATES)) {
       let remote: AsaasPayment | null;
       try {
         remote = await this.findProviderPayment(failed.id);
       } catch {
         return { kind: 'provider_error' };
       }
-      if (remote?.id) {
-        return this.adoptRecoveredPayment(tx, charge, failed, remote, method);
-      }
-      if (Date.now() - failed.createdAt.getTime() >= OUTCOME_SETTLE_MS) {
+
+      if (!remote?.id) {
+        if (!this.outcomeSettled(failed.createdAt)) {
+          unresolved = true;
+          continue;
+        }
         // Consultado depois da janela de acomodação e inexistente no Asaas:
         // não será consultado de novo. O motivo original é preservado.
         await tx.payment.update({
@@ -736,9 +759,46 @@ export class PublicCheckoutService {
             ).slice(0, 255),
           },
         });
+        continue;
       }
+
+      const category = classifyProviderPaymentStatus(remote.status).category;
+      if (category === 'PAID') {
+        return this.adoptRecoveredPayment(tx, charge, failed, remote, method);
+      }
+      if (category === 'OPEN' || category === 'OVERDUE') {
+        if (failed.billingType === billingType) {
+          return this.adoptRecoveredPayment(tx, charge, failed, remote, method);
+        }
+        // Outro método aberto: passa a ser uma alternativa ativa, como as
+        // demais (cancelada se outro método for pago).
+        await this.attachRecoveredPayment(tx, charge.id, failed, remote);
+        continue;
+      }
+      if (category === 'REFUNDED') {
+        await this.attachRecoveredPayment(tx, charge.id, failed, remote);
+        continue;
+      }
+      // Estorno/chargeback em andamento ou recebimento fora do fluxo: exige
+      // revisão (reconcile CLI); nenhuma cobrança nova é criada.
+      this.logger.warn(
+        `Tentativa incerta encontrada no Asaas em situação que exige revisão (status ${remote.status}); nova cobrança não criada.`,
+      );
+      return { kind: 'provider_error' };
+    }
+
+    if (unresolved) {
+      this.logger.warn(
+        'Tentativa anterior com resultado incerto ainda não confirmada no Asaas; nova cobrança não criada.',
+      );
+      return { kind: 'provider_error' };
     }
     return null;
+  }
+
+  /** Janela após a qual a ausência no Asaas encerra uma tentativa incerta. */
+  private outcomeSettled(createdAt: Date): boolean {
+    return Date.now() - createdAt.getTime() >= OUTCOME_SETTLE_MS;
   }
 
   private async adoptRecoveredPayment(

@@ -1082,6 +1082,152 @@ describe('PublicCheckoutService', () => {
       });
     });
 
+    describe('tentativas com resultado incerto', () => {
+      const recent = () => new Date(Date.now() - 2 * 60_000);
+      const notFound = (path: string) => {
+        if (path.includes('externalReference=')) return Promise.resolve({ data: [] });
+        return Promise.resolve({ encodedImage: 'QR', payload: 'PAYLOAD' });
+      };
+
+      it('nao cria nova cobranca enquanto a tentativa incerta do mesmo metodo esta na janela', async () => {
+        mockStartCharge(startCharge({ payments: [failedAttempt({ createdAt: recent() })] }));
+        asaas.get.mockImplementation(notFound);
+
+        await expect(service.startPayment(token, { method: 'PIX' })).rejects.toThrow(
+          ServiceUnavailableException,
+        );
+
+        expect(asaas.post).not.toHaveBeenCalled();
+        expect(tx.payment.create).not.toHaveBeenCalled();
+        expect(tx.payment.update).not.toHaveBeenCalledWith(
+          expect.objectContaining({ where: { id: 'payment-failed' } }),
+        );
+      });
+
+      it('nao abre outro metodo enquanto a tentativa incerta de Pix esta na janela', async () => {
+        mockStartCharge(startCharge({ payments: [failedAttempt({ createdAt: recent() })] }));
+        asaas.get.mockImplementation(notFound);
+
+        await expect(service.startPayment(token, { method: 'CARD' })).rejects.toThrow(
+          ServiceUnavailableException,
+        );
+
+        expect(asaas.get).toHaveBeenCalledWith(
+          expect.stringContaining('externalReference=canfy-payment-payment-failed'),
+        );
+        expect(asaas.post).not.toHaveBeenCalled();
+        expect(tx.payment.create).not.toHaveBeenCalled();
+      });
+
+      it('tentativa incerta de outro metodo encontrada paga conclui o pedido sem nova cobranca', async () => {
+        mockStartCharge(startCharge({ payments: [failedAttempt()] }));
+        asaas.get.mockImplementation(async (path: string) => {
+          if (path.includes('externalReference=')) {
+            return { data: [{ id: 'pay_pix_paid', status: 'RECEIVED' }] };
+          }
+          throw new Error('unexpected ' + path);
+        });
+
+        const result = await service.startPayment(token, { method: 'CARD' });
+
+        expect(result).toEqual({ orderStatus: 'PAID' });
+        expect(asaas.post).not.toHaveBeenCalled();
+        expect(tx.payment.create).not.toHaveBeenCalled();
+        expect(tx.payment.update).toHaveBeenCalledWith(
+          expect.objectContaining({
+            where: { id: 'payment-failed' },
+            data: expect.objectContaining({ providerPaymentId: 'pay_pix_paid' }),
+          }),
+        );
+      });
+
+      it('tentativa incerta de outro metodo encontrada aberta vira alternativa e o metodo pedido segue', async () => {
+        mockStartCharge(startCharge({ payments: [failedAttempt()] }));
+        asaas.get.mockImplementation(async (path: string) => {
+          if (path.includes('externalReference=')) {
+            return { data: [{ id: 'pay_pix_open', status: 'PENDING' }] };
+          }
+          return { id: 'pay_card', status: 'PENDING', invoiceUrl: 'https://asaas/i/card' };
+        });
+        asaas.post.mockResolvedValue({
+          id: 'pay_card', status: 'PENDING', invoiceUrl: 'https://asaas/i/card',
+        });
+
+        const result = await service.startPayment(token, { method: 'CARD' });
+
+        expect(result.orderStatus).toBe('PENDING_PAYMENT');
+        expect(asaas.post).toHaveBeenCalledTimes(1);
+        expect(tx.payment.update).toHaveBeenCalledWith(
+          expect.objectContaining({
+            where: { id: 'payment-failed' },
+            data: expect.objectContaining({ providerPaymentId: 'pay_pix_open', status: 'PENDING' }),
+          }),
+        );
+      });
+
+      it('consulta no maximo duas candidatas por inicio e so cria quando todas foram resolvidas', async () => {
+        const attempts = [
+          failedAttempt({ id: 'att-1' }),
+          failedAttempt({ id: 'att-2', failureReason: 'ASAAS_HTTP_502' }),
+          failedAttempt({ id: 'att-3', failureReason: 'ASAAS_TRANSPORT' }),
+        ];
+        mockStartCharge(startCharge({ payments: attempts }));
+        asaas.get.mockImplementation(notFound);
+
+        await expect(service.startPayment(token, { method: 'PIX' })).rejects.toThrow(
+          ServiceUnavailableException,
+        );
+        expect(asaas.get).toHaveBeenCalledTimes(2);
+        expect(asaas.post).not.toHaveBeenCalled();
+
+        // As duas consultadas ficaram marcadas; o próximo início resolve a última.
+        asaas.get.mockClear();
+        mockStartCharge(startCharge({
+          payments: [
+            failedAttempt({ id: 'att-1', failureReason: 'ASAAS_OUTCOME_NOT_FOUND_TIMEOUT' }),
+            failedAttempt({ id: 'att-2', failureReason: 'ASAAS_OUTCOME_NOT_FOUND_HTTP_502' }),
+            attempts[2],
+          ],
+        }));
+        asaas.post.mockResolvedValue({ id: 'pay_new', status: 'PENDING' });
+
+        await service.startPayment(token, { method: 'PIX' });
+
+        expect(asaas.get).toHaveBeenCalledWith(
+          expect.stringContaining('externalReference=canfy-payment-att-3'),
+        );
+        expect(asaas.post).toHaveBeenCalledTimes(1);
+      });
+
+      it('nao encerra tentativa PENDING sem id do Asaas enquanto a janela nao terminou', async () => {
+        mockStartCharge(startCharge({
+          payments: [failedAttempt({ status: 'PENDING', failureReason: null, createdAt: recent() })],
+        }));
+        asaas.get.mockImplementation(notFound);
+
+        await expect(service.startPayment(token, { method: 'PIX' })).rejects.toThrow(
+          ServiceUnavailableException,
+        );
+        expect(tx.payment.update).not.toHaveBeenCalledWith(
+          expect.objectContaining({ data: expect.objectContaining({ status: 'FAILED' }) }),
+        );
+        expect(asaas.post).not.toHaveBeenCalled();
+      });
+
+      it('nao abre outro metodo enquanto tentativa PENDING sem id do Asaas esta na janela', async () => {
+        mockStartCharge(startCharge({
+          payments: [failedAttempt({ status: 'PENDING', failureReason: null, createdAt: recent() })],
+        }));
+        asaas.get.mockImplementation(notFound);
+
+        await expect(service.startPayment(token, { method: 'CARD' })).rejects.toThrow(
+          ServiceUnavailableException,
+        );
+        expect(asaas.post).not.toHaveBeenCalled();
+        expect(tx.payment.create).not.toHaveBeenCalled();
+      });
+    });
+
     it('nao rebaixa pagamento RECEIVED para CONFIRMED ao reconciliar no inicio', async () => {
       mockStartCharge(startCharge({
         payments: [{ ...failedAttempt({ id: 'payment-pix', status: 'PENDING', providerPaymentId: 'pay_pix', failureReason: null }) }],

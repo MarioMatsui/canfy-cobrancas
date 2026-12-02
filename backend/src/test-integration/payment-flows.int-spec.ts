@@ -389,6 +389,64 @@ describe('Repasses (split) por destinatário', () => {
   });
 });
 
+describe('Tentativa do checkout com resultado incerto', () => {
+  async function uncertainAttempt() {
+    const sub = await createSubaccount(prisma, WALLET_A);
+    const charge = await createCharge(prisma, { splits: [{ subaccountId: sub.id, calculatedValue: '80.00' }] });
+    const attempt = await createPayment(prisma, charge.id, { providerPaymentId: null, status: 'FAILED' });
+    await prisma.payment.update({
+      where: { id: attempt.id },
+      data: { failureReason: 'ASAAS_OUTCOME_UNKNOWN_TIMEOUT' },
+    });
+    return { charge, attempt };
+  }
+
+  it('webhook com externalReference vincula a tentativa e conclui o pedido', async () => {
+    const { attempt } = await uncertainAttempt();
+    const asaas = new FakeAsaas().on('GET', '/payments/pay_late', {
+      id: 'pay_late', status: 'RECEIVED', netValue: 106,
+      split: [{ id: 'spl_late', walletId: WALLET_A, totalValue: 80, status: 'PENDING' }],
+    });
+    const { processor } = makeProcessor(asaas);
+
+    const log = await deliver(processor, 'PAYMENT_RECEIVED', {
+      id: 'pay_late', status: 'RECEIVED', externalReference: 'canfy-payment-' + attempt.id,
+    });
+
+    expect(log.status).toBe('PROCESSED');
+    expect(log.paymentId).toBe(attempt.id);
+    const stored = await prisma.payment.findUniqueOrThrow({ where: { id: attempt.id } });
+    expect(stored).toMatchObject({ providerPaymentId: 'pay_late', status: 'RECEIVED', failureReason: null });
+    expect(await stateOf(attempt.id)).toMatchObject({ order: 'PAID' });
+    const events = await prisma.paymentStateEvent.findMany({ where: { paymentId: attempt.id } });
+    expect(events.some((e) => e.fromStatus === 'FAILED' && e.toStatus === 'PENDING'
+      && (e.reference ?? '').startsWith('linked-by-external-reference'))).toBe(true);
+  });
+
+  it('sem externalReference o evento não vincula nada', async () => {
+    const { attempt } = await uncertainAttempt();
+    const { processor } = makeProcessor(new FakeAsaas());
+
+    await deliver(processor, 'PAYMENT_RECEIVED', { id: 'pay_other', status: 'RECEIVED' });
+
+    const stored = await prisma.payment.findUniqueOrThrow({ where: { id: attempt.id } });
+    expect(stored).toMatchObject({ providerPaymentId: null, status: 'FAILED' });
+  });
+
+  it('não altera pagamento que já tem outro id do Asaas', async () => {
+    const { charge } = await uncertainAttempt();
+    const linked = await createPayment(prisma, charge.id, { providerPaymentId: 'pay_original' });
+    const { processor } = makeProcessor(new FakeAsaas());
+
+    await deliver(processor, 'PAYMENT_CREATED', {
+      id: 'pay_intruder', status: 'PENDING', externalReference: 'canfy-payment-' + linked.id,
+    });
+
+    const stored = await prisma.payment.findUniqueOrThrow({ where: { id: linked.id } });
+    expect(stored.providerPaymentId).toBe('pay_original');
+  });
+});
+
 describe('Cobranças legadas (sem Payment)', () => {
   it('link reutilizável: o segundo pagamento não sobrescreve os repasses do primeiro', async () => {
     const sub = await createSubaccount(prisma, WALLET_A);

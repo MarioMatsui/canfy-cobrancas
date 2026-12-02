@@ -127,6 +127,51 @@ describe('Checkout consistente com webhook e sync', () => {
     expect(events.map((event) => `${event.fromStatus}->${event.toStatus}`)).toContain('FAILED->PENDING');
   });
 
+  it('ausência imediata no Asaas não libera nova cobrança; só depois da janela de acomodação', async () => {
+    const { charge } = await sale();
+    const asaas = new FakeAsaas().on(
+      'POST',
+      '/payments',
+      new AsaasApiException(undefined, [], { kind: 'TIMEOUT', outcomeUnknown: true }),
+    );
+    const service = checkout(asaas);
+    await expect(service.startPayment(charge.publicToken!, { method: 'PIX' })).rejects.toBeInstanceOf(
+      ServiceUnavailableException,
+    );
+
+    // Nova tentativa logo em seguida, por Pix ou por cartão: a listagem ainda
+    // não mostra a cobrança, mas isso não prova que ela não existe.
+    asaas.on('GET', /externalReference=canfy-payment-/, { data: [] });
+    for (const method of ['PIX', 'CARD'] as const) {
+      await expect(service.startPayment(charge.publicToken!, { method })).rejects.toBeInstanceOf(
+        ServiceUnavailableException,
+      );
+    }
+    expect(asaas.count('POST', '/payments')).toBe(1);
+    let payments = await prisma.payment.findMany({ where: { chargeId: charge.id } });
+    expect(payments).toHaveLength(1);
+    expect(payments[0].failureReason).toBe('ASAAS_OUTCOME_UNKNOWN_TIMEOUT');
+
+    // Passada a janela (11 min), a ausência encerra a tentativa e o novo
+    // pagamento é criado normalmente.
+    await prisma.payment.update({
+      where: { id: payments[0].id },
+      data: { createdAt: new Date(Date.now() - 11 * 60_000) },
+    });
+    asaas
+      .on('POST', '/payments', { id: 'pay_new', status: 'PENDING' })
+      .on('GET', '/payments/pay_new/pixQrCode', { encodedImage: 'QR', payload: 'PAYLOAD' });
+
+    const result = await service.startPayment(charge.publicToken!, { method: 'PIX' });
+
+    expect(result.orderStatus).toBe('PENDING_PAYMENT');
+    expect(asaas.count('POST', '/payments')).toBe(2);
+    payments = await prisma.payment.findMany({ where: { chargeId: charge.id }, orderBy: { createdAt: 'asc' } });
+    expect(payments).toHaveLength(2);
+    expect(payments[0].failureReason).toBe('ASAAS_OUTCOME_NOT_FOUND_TIMEOUT');
+    expect(payments[1]).toMatchObject({ providerPaymentId: 'pay_new', status: 'PENDING' });
+  });
+
   it('recusa por wallet bloqueada registra a restrição citada; cobrança aceita depois a encerra', async () => {
     const { charge, sub } = await sale();
     const asaas = new FakeAsaas().on(
