@@ -82,7 +82,9 @@ describe('AsaasService', () => {
     expect((thrown as AsaasApiException).providerStatus).toBe(400);
     expect((thrown as AsaasApiException).errorCodes).toEqual(['invalid_callback']);
     expect(errorSpy).toHaveBeenCalledWith(
-      'Asaas API error: HTTP 400 codes=invalid_callback',
+      expect.stringMatching(
+        /^Asaas API error: HTTP 400 codes=invalid_callback kind=VALIDATION method=POST route=\/payments lane=critical durationMs=\d+$/,
+      ),
     );
 
     const logged = errorSpy.mock.calls.flat().join(' ');
