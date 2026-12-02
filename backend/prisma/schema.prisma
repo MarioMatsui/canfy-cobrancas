@@ -179,6 +179,13 @@ model Subaccount {
   activationResentAt   DateTime?      @map("activation_resent_at")
   asaasGeneralStatus   String?        @map("asaas_general_status")
   asaasStatusCheckedAt DateTime?      @map("asaas_status_checked_at")
+  /// Momento da última leitura confirmada do saldo no Asaas (NULL = desconhecido).
+  balanceSyncedAt      DateTime?      @map("balance_synced_at") @db.Timestamptz(6)
+  /// Restrição de recebimento de split observada no Asaas (só com evidência).
+  splitRestrictionCode       String?   @map("split_restriction_code")
+  splitRestrictionDetectedAt DateTime? @map("split_restriction_detected_at") @db.Timestamptz(6)
+  splitRestrictionLastSeenAt DateTime? @map("split_restriction_last_seen_at") @db.Timestamptz(6)
+  splitRestrictionClearedAt  DateTime? @map("split_restriction_cleared_at") @db.Timestamptz(6)
   createdAt            DateTime       @default(now()) @map("created_at")
   updatedAt            DateTime       @updatedAt @map("updated_at")
 
@@ -373,6 +380,10 @@ model Charge {
   netValue      Decimal? @map("net_value") @db.Decimal(12, 2)
   // =========================================================
 
+  /// Agenda da sincronização periódica de cobranças legadas/links reutilizáveis.
+  providerCheckedAt   DateTime? @map("provider_checked_at") @db.Timestamptz(6)
+  providerNextCheckAt DateTime? @map("provider_next_check_at") @db.Timestamptz(6)
+
   customer             Customer?          @relation(fields: [customerId], references: [id], onDelete: SetNull)
   createdBy            User?              @relation("ChargeCreatedBy", fields: [createdByUserId], references: [id], onDelete: SetNull)
   createdByIntegration IntegrationApiKey? @relation("ChargeCreatedByIntegration", fields: [createdByIntegrationId], references: [id], onDelete: SetNull)
@@ -397,6 +408,7 @@ model Charge {
   @@index([createdByIntegrationId])
   @@index([doctorSubaccountId])
   @@index([createdAt])
+  @@index([providerNextCheckAt])
   @@unique([createdByIntegrationId, integrationIdempotencyKey], map: "charges_integration_idempotency_key")
   @@map("charges")
 }
@@ -469,6 +481,11 @@ model Payment {
   createdAt DateTime  @default(now()) @map("created_at") @db.Timestamptz(6)
   updatedAt DateTime  @updatedAt @map("updated_at") @db.Timestamptz(6)
 
+  /// Última consulta ao Asaas feita pela sincronização periódica.
+  providerCheckedAt   DateTime? @map("provider_checked_at") @db.Timestamptz(6)
+  /// Próxima consulta agendada (NULL = fora da sincronização periódica).
+  providerNextCheckAt DateTime? @map("provider_next_check_at") @db.Timestamptz(6)
+
   charge       Charge        @relation(fields: [chargeId], references: [id], onDelete: Cascade)
   splitResults SplitResult[]
   webhookLogs  WebhookLog[]
@@ -478,6 +495,7 @@ model Payment {
   @@index([providerInstallmentId])
   @@index([chargeId])
   @@index([status])
+  @@index([providerNextCheckAt])
   @@map("payments")
 }
 
@@ -595,6 +613,12 @@ model SplitResult {
   fixedValue          Decimal? @map("fixed_value") @db.Decimal(12, 2)
   status              String   @default("PENDING")
   createdAt           DateTime @default(now()) @map("created_at")
+  /// Evidência bruta do Asaas: status do split (DONE, AWAITING_CREDIT, CANCELLED...).
+  providerStatus             String?   @map("provider_status")
+  providerCancellationReason String?   @map("provider_cancellation_reason")
+  /// Id do split no Asaas quando há um único split para o destinatário.
+  providerSplitId            String?   @map("provider_split_id")
+  statusUpdatedAt            DateTime? @map("status_updated_at") @db.Timestamptz(6)
 
   charge   Charge     @relation(fields: [chargeId], references: [id])
   payment  Payment?   @relation(fields: [paymentId], references: [id], onDelete: SetNull)
@@ -625,12 +649,20 @@ model WebhookLog {
   processedAt     DateTime?       @map("processed_at") @db.Timestamptz(6)
   errorMessage    String?         @map("error_message")
   createdAt       DateTime        @default(now()) @map("created_at")
+  /// Tentativas de processamento já iniciadas (inbox durável).
+  attempts        Int             @default(0)
+  /// Próxima tentativa agendada (NULL = sem nova tentativa).
+  nextAttemptAt   DateTime?       @map("next_attempt_at") @db.Timestamptz(6)
+  /// Lease do processamento em andamento.
+  lockedUntil     DateTime?       @map("locked_until") @db.Timestamptz(6)
+  lastAttemptAt   DateTime?       @map("last_attempt_at") @db.Timestamptz(6)
 
   payment Payment? @relation(fields: [paymentId], references: [id], onDelete: SetNull)
 
   @@index([event])
   @@index([createdAt])
   @@index([paymentId])
+  @@index([status, nextAttemptAt])
   @@map("webhook_logs")
 }
 
@@ -912,4 +944,28 @@ model DoctorOrganizationLinkEvent {
   createdAt DateTime @default(now()) @map("created_at") @db.Timestamptz(6)
   @@index([doctorId,createdAt])
   @@map("doctor_organization_link_events")
+}
+
+/// Trilha de auditoria das mudanças de estado financeiro feitas por webhooks,
+/// sincronização e conciliação. Sem chaves estrangeiras: o histórico sobrevive
+/// à remoção dos registros de origem.
+model PaymentStateEvent {
+  id         String   @id @default(uuid())
+  /// PAYMENT | INSTALLMENT | CHARGE | SPLIT_RESULT
+  entity     String
+  entityId   String   @map("entity_id")
+  paymentId  String?  @map("payment_id")
+  chargeId   String?  @map("charge_id")
+  fromStatus String?  @map("from_status")
+  toStatus   String   @map("to_status")
+  /// WEBHOOK | SYNC | RECONCILIATION | CHECKOUT
+  source     String
+  /// Evento do Asaas, id do webhook log ou comando de conciliação.
+  reference  String?
+  createdAt  DateTime @default(now()) @map("created_at") @db.Timestamptz(6)
+
+  @@index([paymentId])
+  @@index([chargeId])
+  @@index([createdAt])
+  @@map("payment_state_events")
 }
