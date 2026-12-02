@@ -115,8 +115,28 @@ describe('PublicCheckoutService', () => {
         update: jest.fn().mockResolvedValue({}),
         findMany: jest.fn().mockResolvedValue([]),
         count: jest.fn().mockResolvedValue(0),
+        findUnique: jest.fn().mockResolvedValue({ chargeId: 'charge-1' }),
+        findUniqueOrThrow: jest.fn(async ({ where }: { where: { id: string } }) => ({
+          id: where.id,
+          chargeId: 'charge-1',
+          status: 'PENDING',
+          paidAt: null,
+          netValue: null,
+        })),
+      },
+      subaccount: {
+        updateMany: jest.fn().mockResolvedValue({ count: 0 }),
+      },
+      paymentStateEvent: {
+        create: jest.fn().mockResolvedValue({}),
       },
     };
+    // Estado do pedido recalculado pelas regras compartilhadas (payment-state.writer).
+    tx.charge.findUniqueOrThrow = jest.fn().mockResolvedValue({
+      orderStatus: 'PENDING_PAYMENT',
+      status: 'PENDING',
+      netValue: null,
+    });
 
     prisma = {
       charge: { findUnique: jest.fn() },
@@ -127,7 +147,8 @@ describe('PublicCheckoutService', () => {
       get: jest.fn(),
       post: jest.fn(),
       delete: jest.fn().mockResolvedValue(undefined),
-    };
+      runInLane: jest.fn((_lane: string, fn: () => unknown) => fn()),
+    } as any;
     configGet = jest.fn((key: string) =>
       key === 'CHECKOUT_FRONTEND_URL' ? 'https://pagar.canfy.com.br' : undefined,
     );
@@ -730,11 +751,13 @@ describe('PublicCheckoutService', () => {
       service.startPayment(token, { method: 'PIX' }),
     ).rejects.toThrow(ServiceUnavailableException);
 
+    // Erro depois de enviar o POST /payments: o Asaas pode ter criado a
+    // cobrança, então a tentativa fica marcada como de resultado incerto.
     expect(tx.payment.update).toHaveBeenCalledWith(
       expect.objectContaining({
         data: expect.objectContaining({
           status: 'FAILED',
-          failureReason: 'PROVIDER_REQUEST_FAILED',
+          failureReason: 'ASAAS_OUTCOME_UNKNOWN_LOCAL',
         }),
       }),
     );
@@ -894,5 +917,248 @@ describe('PublicCheckoutService', () => {
     expect(asaas.delete).not.toHaveBeenCalled();
     expect(JSON.stringify(result)).not.toContain('pay_card_internal');
     expect(JSON.stringify(result)).not.toContain('pay_pix_internal');
+  });
+
+  describe('resultado incerto, restricao de carteira e recuperacao', () => {
+    const failedAttempt = (overrides: Record<string, unknown> = {}) => ({
+      id: 'payment-failed',
+      providerPaymentId: null,
+      providerInstallmentId: null,
+      installments: 1,
+      billingType: 'PIX',
+      amount: D('110.00'),
+      status: 'FAILED',
+      invoiceUrl: null,
+      pixQrCode: null,
+      pixCopyPaste: null,
+      dueDate: null,
+      failureReason: 'ASAAS_OUTCOME_UNKNOWN_TIMEOUT',
+      createdAt: new Date(Date.now() - 60 * 60_000),
+      ...overrides,
+    });
+
+    it('marca timeout do POST /payments como resultado incerto', async () => {
+      mockStartCharge();
+      asaas.post.mockRejectedValue(
+        new AsaasApiException(undefined, [], { kind: 'TIMEOUT', outcomeUnknown: true }),
+      );
+
+      await expect(service.startPayment(token, { method: 'PIX' })).rejects.toThrow(
+        ServiceUnavailableException,
+      );
+
+      expect(tx.payment.update).toHaveBeenCalledWith(
+        expect.objectContaining({
+          data: { status: 'FAILED', failureReason: 'ASAAS_OUTCOME_UNKNOWN_TIMEOUT' },
+        }),
+      );
+    });
+
+    it('classifica wallet bloqueada sem alterar destinatarios e registra so a wallet citada', async () => {
+      const charge = mockStartCharge(startCharge({
+        splits: [
+          {
+            subaccountId: 'supplier-1',
+            recipientType: 'SUPPLIER',
+            calculatedValue: D('90.00'),
+            subaccount: { walletId: '11111111-2222-3333-4444-555555555555' },
+          },
+        ],
+      }));
+      asaas.post.mockRejectedValue(
+        new AsaasApiException(400, ['invalid_action'], {
+          kind: 'FINANCIAL_RESTRICTION',
+          financialRestriction: 'SPLIT_WALLET_BLOCKED',
+          walletIds: ['11111111-2222-3333-4444-555555555555', '99999999-2222-3333-4444-555555555555'],
+        }),
+      );
+
+      await expect(service.startPayment(token, { method: 'PIX' })).rejects.toThrow(
+        ServiceUnavailableException,
+      );
+
+      expect(tx.payment.update).toHaveBeenCalledWith(
+        expect.objectContaining({
+          data: {
+            status: 'FAILED',
+            failureReason: 'ASAAS_HTTP_400_INVALID_ACTION_SPLIT_WALLET_BLOCKED',
+          },
+        }),
+      );
+      const body = asaas.post.mock.calls.find((call) => call[0] === '/payments')?.[1];
+      expect(body.split).toEqual([
+        { walletId: charge.splits[0].subaccount.walletId, fixedValue: 90 },
+      ]);
+      expect(tx.subaccount.updateMany).toHaveBeenCalledWith(
+        expect.objectContaining({
+          where: expect.objectContaining({
+            walletId: { in: ['11111111-2222-3333-4444-555555555555'], mode: 'insensitive' },
+          }),
+        }),
+      );
+    });
+
+    it('nao infere restricao quando o Asaas nao cita a wallet', async () => {
+      mockStartCharge();
+      asaas.post.mockRejectedValue(
+        new AsaasApiException(400, ['invalid_action'], {
+          kind: 'FINANCIAL_RESTRICTION',
+          financialRestriction: 'SPLIT_WALLET_BLOCKED',
+        }),
+      );
+
+      await expect(service.startPayment(token, { method: 'PIX' })).rejects.toThrow(
+        ServiceUnavailableException,
+      );
+
+      expect(tx.subaccount.updateMany).not.toHaveBeenCalled();
+    });
+
+    it('encerra restricao anterior quando o Asaas aceita o split da wallet', async () => {
+      mockStartCharge();
+      asaas.post.mockResolvedValue({ id: 'pay_pix', status: 'PENDING' });
+      asaas.get.mockResolvedValue({ encodedImage: 'QR', payload: 'PAYLOAD' });
+
+      await service.startPayment(token, { method: 'PIX' });
+
+      expect(tx.subaccount.updateMany).toHaveBeenCalledWith(
+        expect.objectContaining({
+          where: { walletId: { in: ['wallet_supplier'], mode: 'insensitive' }, splitRestrictionCode: { not: null } },
+          data: expect.objectContaining({ splitRestrictionCode: null }),
+        }),
+      );
+    });
+
+    it('nao consulta o Asaas para recuperar uma recusa definitiva', async () => {
+      mockStartCharge(startCharge({
+        payments: [failedAttempt({ failureReason: 'ASAAS_HTTP_400_INVALID_ACTION' })],
+      }));
+      asaas.post.mockResolvedValue({ id: 'pay_pix', status: 'PENDING' });
+      asaas.get.mockResolvedValue({ encodedImage: 'QR', payload: 'PAYLOAD' });
+
+      await service.startPayment(token, { method: 'PIX' });
+
+      expect(asaas.get).not.toHaveBeenCalledWith(expect.stringContaining('externalReference='));
+      expect(asaas.post).toHaveBeenCalledWith('/payments', expect.anything());
+    });
+
+    it('recupera pelo externalReference uma tentativa de resultado incerto em vez de duplicar', async () => {
+      mockStartCharge(startCharge({ payments: [failedAttempt()] }));
+      asaas.get.mockImplementation(async (path: string) => {
+        if (path.includes('externalReference=canfy-payment-payment-failed')) {
+          return { data: [{ id: 'pay_recovered', status: 'PENDING' }] };
+        }
+        if (path === '/payments/pay_recovered/pixQrCode') {
+          return { encodedImage: 'QR', payload: 'PAYLOAD' };
+        }
+        throw new Error('unexpected ' + path);
+      });
+
+      const result = await service.startPayment(token, { method: 'PIX' });
+
+      expect(result.orderStatus).toBe('PENDING_PAYMENT');
+      expect(asaas.post).not.toHaveBeenCalledWith('/payments', expect.anything());
+      expect(tx.payment.update).toHaveBeenCalledWith(
+        expect.objectContaining({
+          where: { id: 'payment-failed' },
+          data: expect.objectContaining({ providerPaymentId: 'pay_recovered', status: 'PENDING' }),
+        }),
+      );
+    });
+
+    it('marca como consultada a tentativa incerta inexistente no Asaas e preserva o motivo', async () => {
+      mockStartCharge(startCharge({ payments: [failedAttempt()] }));
+      asaas.get.mockImplementation(async (path: string) => {
+        if (path.includes('externalReference=')) return { data: [] };
+        return { encodedImage: 'QR', payload: 'PAYLOAD' };
+      });
+      asaas.post.mockResolvedValue({ id: 'pay_new', status: 'PENDING' });
+
+      await service.startPayment(token, { method: 'PIX' });
+
+      expect(tx.payment.update).toHaveBeenCalledWith({
+        where: { id: 'payment-failed' },
+        data: { failureReason: 'ASAAS_OUTCOME_NOT_FOUND_TIMEOUT' },
+      });
+    });
+
+    it('nao rebaixa pagamento RECEIVED para CONFIRMED ao reconciliar no inicio', async () => {
+      mockStartCharge(startCharge({
+        payments: [{ ...failedAttempt({ id: 'payment-pix', status: 'PENDING', providerPaymentId: 'pay_pix', failureReason: null }) }],
+      }));
+      tx.payment.findUniqueOrThrow.mockResolvedValue({
+        id: 'payment-pix',
+        chargeId: 'charge-1',
+        status: 'RECEIVED',
+        paidAt: new Date('2026-11-01T10:00:00Z'),
+        netValue: null,
+      });
+      asaas.get.mockResolvedValue({ id: 'pay_pix', status: 'CONFIRMED' });
+
+      const result = await service.startPayment(token, { method: 'CARD' });
+
+      expect(result).toEqual({ orderStatus: 'PAID' });
+      const statusWrites = tx.payment.update.mock.calls.filter(
+        ([args]: [{ where: { id: string }; data: Record<string, unknown> }]) =>
+          args.where.id === 'payment-pix' && 'status' in args.data,
+      );
+      expect(statusWrites).toHaveLength(0);
+    });
+  });
+
+  describe('cache do QR Code Pix no polling publico', () => {
+    function pendingPix() {
+      prisma.charge.findUnique.mockResolvedValue({
+        ...publicCharge,
+        orderStatus: 'PENDING_PAYMENT',
+        payments: [
+          {
+            providerPaymentId: 'pay_pix_cache',
+            billingType: 'PIX',
+            amount: D('110.00'),
+            status: 'PENDING',
+            invoiceUrl: null,
+            pixQrCode: 'QR_SALVO',
+            pixCopyPaste: 'PAYLOAD_SALVO',
+            createdAt: new Date(),
+          },
+        ],
+      });
+    }
+
+    it('reutiliza o QR Code por ate 2 minutos e deduplica leituras simultaneas', async () => {
+      pendingPix();
+      asaas.get.mockResolvedValue({
+        encodedImage: 'QR_ATUAL',
+        payload: 'PAYLOAD_ATUAL',
+        expirationDate: new Date(Date.now() + 86_400_000).toISOString(),
+      });
+
+      const [first, second] = await Promise.all([
+        service.findByToken(token),
+        service.findByToken(token),
+      ]);
+      const third = await service.findByToken(token);
+
+      expect(asaas.get).toHaveBeenCalledTimes(1);
+      expect((asaas as any).runInLane).toHaveBeenCalledWith('standard', expect.any(Function));
+      for (const result of [first, second, third]) {
+        expect(result.availablePayments[0]).toMatchObject({ pixQrCode: 'QR_ATUAL' });
+      }
+    });
+
+    it('usa os dados salvos quando o Asaas falha e tenta de novo na proxima leitura', async () => {
+      pendingPix();
+      asaas.get
+        .mockRejectedValueOnce(new AsaasApiException(429, [], { kind: 'RATE_LIMIT_QUOTA' }))
+        .mockResolvedValueOnce({ encodedImage: 'QR_ATUAL', payload: 'PAYLOAD_ATUAL' });
+
+      const first = await service.findByToken(token);
+      const second = await service.findByToken(token);
+
+      expect(first.availablePayments[0]).toMatchObject({ pixQrCode: 'QR_SALVO', pixCopyPaste: 'PAYLOAD_SALVO' });
+      expect(second.availablePayments[0]).toMatchObject({ pixQrCode: 'QR_ATUAL' });
+      expect(asaas.get).toHaveBeenCalledTimes(2);
+    });
   });
 });

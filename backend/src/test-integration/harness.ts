@@ -28,7 +28,7 @@ export function createPrisma(): PrismaService {
 export async function resetDatabase(prisma: PrismaClient): Promise<void> {
   await prisma.$executeRawUnsafe(`
     TRUNCATE TABLE payment_state_events, webhook_logs, split_results, payment_installments,
-      payments, charge_splits, charges, subaccounts RESTART IDENTITY CASCADE
+      payments, charge_splits, charges, subaccounts, customers RESTART IDENTITY CASCADE
   `);
 }
 
