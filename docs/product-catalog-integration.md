@@ -24,3 +24,6 @@ O catálogo do MsgDesk consulta a cada 45s enquanto visível, no retorno do foco
 
 ## Testes de aceite
 Validar em homologação (nacional/internacional, ativo/inativo, falta COA/imagem, edição, alteração de fornecedor, câmbio indisponível, ID original e criação de cobrança com snapshot). Validar permissões, 401/403, volume persistente, backups, split, frete e checkout sem regressão.
+
+## Modalidade Canfy
+Produtos do catálogo são sempre Nacionais ou Internacionais (herdam a modalidade do fornecedor) e nunca podem ser classificados como Canfy; o banco impõe isso por CHECK. A modalidade Canfy existe apenas para itens avulsos de cobrança, sem fornecedor externo. Regras, contrato de API e procedimento de ativação: [modalidade-canfy.md](modalidade-canfy.md).
