@@ -9,6 +9,7 @@ import {
   SubaccountType,
 } from '@prisma/client';
 import { PrismaService } from '../../common/prisma/prisma.service';
+import { requireSupplierFulfillment } from '../../common/fulfillment/fulfillment';
 import {DOCTOR_FINANCIAL_ELIGIBILITY} from '../doctors/doctor-financial-eligibility';
 import {
   ExchangeRateService,
@@ -287,7 +288,7 @@ export class IntegrationReadService {
         id: row.id,
         name: row.name,
         active: row.active,
-        fulfillmentType: row.fulfillmentType!,
+        fulfillmentType: requireSupplierFulfillment(row.fulfillmentType!, 'fornecedor ' + row.id),
       })),
       pagination: this.pagination(page, limit, total),
     };
@@ -310,7 +311,7 @@ export class IntegrationReadService {
       id: row.id,
       name: row.name,
       active: row.active,
-      fulfillmentType: row.fulfillmentType!,
+      fulfillmentType: requireSupplierFulfillment(row.fulfillmentType!, 'fornecedor ' + row.id),
     };
   }
 
@@ -803,7 +804,7 @@ export class IntegrationReadService {
     supplier: {
       id: string;
       name: string;
-      fulfillmentType: 'NATIONAL' | 'INTERNATIONAL' | null;
+      fulfillmentType: FulfillmentType | null;
     } | null;
   }, quote: UsdBrlQuote | null): IntegrationProductDto {
     const priceBrl =
@@ -829,7 +830,10 @@ export class IntegrationReadService {
         ? {
             id: row.supplier.id,
             name: row.supplier.name,
-            fulfillmentType: row.supplier.fulfillmentType,
+            fulfillmentType: requireSupplierFulfillment(
+              row.supplier.fulfillmentType,
+              'fornecedor do produto ' + row.id,
+            ),
           }
         : null,
     };

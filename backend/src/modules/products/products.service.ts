@@ -6,6 +6,7 @@ import {
   ProductType,
   SubaccountType,
 } from '@prisma/client';
+import { assertNever, requireSupplierFulfillment } from '../../common/fulfillment/fulfillment';
 import { PrismaService } from '../../common/prisma/prisma.service';
 import {
   ExchangeRateService,
@@ -61,10 +62,21 @@ export class ProductsService {
     };
   }
 
+  /**
+   * Moeda do catálogo derivada da modalidade do fornecedor externo. Exaustivo:
+   * CANFY nunca é modalidade de fornecedor (CHECK no banco) e é rejeitado aqui
+   * em vez de ser tratado silenciosamente como nacional.
+   */
   private currencyForFulfillment(fulfillmentType: FulfillmentType) {
-    return fulfillmentType === FulfillmentType.INTERNATIONAL
-      ? ProductPriceCurrency.USD
-      : ProductPriceCurrency.BRL;
+    const supplierType = requireSupplierFulfillment(fulfillmentType, 'fornecedor de produto');
+    switch (supplierType) {
+      case FulfillmentType.INTERNATIONAL:
+        return ProductPriceCurrency.USD;
+      case FulfillmentType.NATIONAL:
+        return ProductPriceCurrency.BRL;
+      default:
+        return assertNever(supplierType, 'currencyForFulfillment');
+    }
   }
 
   private listWhere(query: ListProductsDto): Prisma.ProductWhereInput {
