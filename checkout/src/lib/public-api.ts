@@ -29,8 +29,8 @@ export type PublicPaymentStartResult =
 const API_BASE = (process.env.NEXT_PUBLIC_API_URL || '/api').replace(/\/+$/, '');
 const ORDER_STATUSES = new Set<PublicOrderStatus>(['READY', 'PENDING_PAYMENT', 'PAID']);
 const ORDER_KINDS = new Set<PublicOrderKind>(['PRODUCT', 'CONSULTATION']);
-const FULFILLMENT_TYPES = new Set<PublicFulfillmentType>(['NATIONAL', 'INTERNATIONAL']);
-const SHIPMENT_TYPES = new Set<PublicShipmentType>(['NATIONAL', 'INTERNATIONAL']);
+const FULFILLMENT_TYPES = new Set<PublicFulfillmentType>(['NATIONAL', 'INTERNATIONAL', 'CANFY']);
+const SHIPMENT_TYPES = new Set<PublicShipmentType>(['NATIONAL', 'INTERNATIONAL', 'CANFY']);
 const PAYMENT_METHODS = new Set<PaymentMethod>(['PIX', 'CARD']);
 const PAYMENT_STATUSES = new Set<PublicPaymentStatus>([
   'PENDING',
