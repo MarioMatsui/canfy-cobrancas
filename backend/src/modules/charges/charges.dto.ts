@@ -28,10 +28,23 @@ export enum DiscountTypeDto {
   FIXED = 'FIXED',
 }
 
+/** Modalidade operacional informada para um item de cobrança. */
 export enum FulfillmentTypeDto {
   NATIONAL = 'NATIONAL',
   INTERNATIONAL = 'INTERNATIONAL',
+  CANFY = 'CANFY',
 }
+
+export const ITEM_FULFILLMENT_DESCRIPTION =
+  'Modalidade do item. CANFY: produto avulso operado pela conta principal, sem fornecedor externo ' +
+  '(exige ausência de supplierSubaccountId; proibido para productId e consultas). ' +
+  'NATIONAL/INTERNATIONAL: opcional; se informado, deve coincidir com a modalidade do fornecedor. ' +
+  'Omitido: a modalidade é derivada do fornecedor (comportamento legado). ' +
+  'A ausência de fornecedor nunca implica CANFY: é preciso informar CANFY explicitamente.';
+
+export const CANFY_SHIPPING_DESCRIPTION =
+  'Frete Canfy em R$ (máx. 2 casas, >= 0). Permanece integralmente na conta principal e não gera repasse. ' +
+  'Só pode ser positivo quando houver item CANFY. Omitido = 0 (não herda nenhum frete padrão).';
 
 export enum ProductTypeDto {
   OIL = 'OIL',
@@ -89,17 +102,16 @@ export class CreateChargeItemDto {
   @IsOptional()
   unitPrice?: number;
 
-  @ApiPropertyOptional({ description: 'Fornecedor. Obrigatório em item avulso de pedido de produto.' })
+  @ApiPropertyOptional({
+    description:
+      'Fornecedor. Obrigatório em item avulso NATIONAL/INTERNATIONAL de pedido de produto; ' +
+      'deve estar ausente quando fulfillmentType = CANFY.',
+  })
   @IsUUID('4')
   @IsOptional()
   supplierSubaccountId?: string;
 
-  @ApiPropertyOptional({
-    enum: FulfillmentTypeDto,
-    deprecated: true,
-    description:
-      'LEGADO: aceito apenas por compatibilidade e ignorado. A modalidade é resolvida pela subconta do fornecedor.',
-  })
+  @ApiPropertyOptional({ enum: FulfillmentTypeDto, description: ITEM_FULFILLMENT_DESCRIPTION })
   @IsEnum(FulfillmentTypeDto)
   @IsOptional()
   fulfillmentType?: FulfillmentTypeDto;
@@ -187,6 +199,13 @@ export class CreateChargeDto {
   @Min(0)
   @IsOptional()
   internationalShippingAmount?: number;
+
+  @ApiPropertyOptional({ example: 30, description: CANFY_SHIPPING_DESCRIPTION })
+  @Type(() => Number)
+  @IsNumber({ allowNaN: false, allowInfinity: false, maxDecimalPlaces: 2 })
+  @Min(0)
+  @IsOptional()
+  canfyShippingAmount?: number;
 
   @ApiPropertyOptional({
     description: 'Médico opcional associado ao pedido. Se omitido, a cobrança não terá split médico.',

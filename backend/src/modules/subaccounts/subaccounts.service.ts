@@ -59,6 +59,13 @@ export class SubaccountsService {
     fulfillmentType: FulfillmentType | null | undefined,
     requireSupplierFulfillment = false,
   ): void {
+    // Defesa em profundidade: o DTO e o CHECK do banco também impedem CANFY.
+    if (fulfillmentType === FulfillmentType.CANFY) {
+      throw new BadRequestException(
+        'A modalidade Canfy é exclusiva de itens avulsos de cobrança e não pode ser atribuída a uma subconta.',
+      );
+    }
+
     if (type === SubaccountType.SUPPLIER) {
       if (requireSupplierFulfillment && !fulfillmentType) {
         throw new BadRequestException(

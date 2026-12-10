@@ -3,9 +3,15 @@
 import { keepPreviousData, useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import type { AxiosError } from 'axios';
 import { ClipboardCopy, Plus, Trash2, X } from 'lucide-react';
-import { memo, useCallback, useMemo, useState } from 'react';
+import { memo, useCallback, useEffect, useMemo, useState } from 'react';
 import toast from 'react-hot-toast';
 import api from '@/lib/api';
+import {
+  computeChargePreview,
+  parseShippingField,
+  type PreviewFulfillment,
+  type ShippingFieldParse,
+} from '@/lib/charge-preview';
 import { invalidateFinancialData } from '@/lib/query-keys';
 import { useDebouncedValue } from '@/lib/use-debounced-value';
 
@@ -86,7 +92,12 @@ type Item = {
   quantity: number;
   unitPrice: string;
   supplierSubaccountId: string;
+  /** Item avulso da modalidade Canfy: sem fornecedor externo. */
+  canfy: boolean;
 };
+
+/** Valor interno do seletor para a opção Canfy; nunca é enviado ao backend. */
+const CANFY_OPTION = '__canfy__';
 
 type SplitDraft = { mode: SplitCalculationType; value: string };
 type SplitDraftMap = Record<string, SplitDraft>;
@@ -107,6 +118,7 @@ const blankProduct = (): Item => ({
   quantity: 1,
   unitPrice: '',
   supplierSubaccountId: '',
+  canfy: false,
 });
 
 const blankConsultation = (): Item => ({
@@ -116,6 +128,7 @@ const blankConsultation = (): Item => ({
   quantity: 1,
   unitPrice: '',
   supplierSubaccountId: '',
+  canfy: false,
 });
 
 const money = (value: unknown) =>
@@ -133,7 +146,6 @@ const futureDate = (days: number) => {
 };
 
 const inputNumber = (value: number) => String(Number(value.toFixed(2)));
-const roundMoney = (value: number) => Math.round((value + Number.EPSILON) * 100) / 100;
 
 const apiErrorMessage = (error: unknown, fallback: string) => {
   const apiError = error as AxiosError<ApiErrorBody>;
@@ -230,6 +242,7 @@ export default function ChargesPage() {
   const [discountValue, setDiscountValue] = useState('');
   const [nationalShippingAmount, setNationalShippingAmount] = useState('');
   const [internationalShippingAmount, setInternationalShippingAmount] = useState('');
+  const [canfyShippingAmount, setCanfyShippingAmount] = useState('');
   const [maxInstallments, setMaxInstallments] = useState(1);
   const [expiresAt, setExpiresAt] = useState('');
   const [description, setDescription] = useState('');
@@ -297,149 +310,106 @@ export default function ChargesPage() {
     [suppliers],
   );
 
-  const itemFulfillment = (item: Item): FulfillmentType | null =>
-    suppliersById.get(item.supplierSubaccountId)?.fulfillmentType ?? null;
+  const itemFulfillment = (item: Item): PreviewFulfillment | null =>
+    item.canfy ? 'CANFY' : (suppliersById.get(item.supplierSubaccountId)?.fulfillmentType ?? null);
+
+  const settingValue = (key: string) =>
+    settingsQuery.data?.find((entry) => entry.key === key)?.value;
 
   const setting = (key: string, fallback: number) => {
-    const parsed = Number(settingsQuery.data?.find((entry) => entry.key === key)?.value);
+    const parsed = Number(settingValue(key));
     return Number.isFinite(parsed) ? parsed : fallback;
   };
+
+  // A opção Canfy só é oferecida com a modalidade ativada no backend.
+  const canfyEnabled = settingValue('canfy_fulfillment_enabled')?.trim() === 'true';
 
   const supplierDefaultPct = setting('product_supplier_percentage', 70);
   const productDoctorDefaultPct = setting('product_doctor_percentage', 5);
   const consultationDoctorDefaultPct = setting('consultation_doctor_percentage', 85);
+  const internationalShippingDefault = setting('international_shipping_default', 150);
 
-  const subtotal = useMemo(
-    () =>
-      items.reduce(
-        (sum, item) => sum + (Number(item.unitPrice) || 0) * item.quantity,
-        0,
-      ),
-    [items],
-  );
+  // Vazio = não informado; "0" = zero explícito (o padrão internacional só vale
+  // quando o campo fica vazio).
+  const nationalShippingField = parseShippingField(nationalShippingAmount);
+  const internationalShippingField = parseShippingField(internationalShippingAmount);
+  const canfyShippingField = parseShippingField(canfyShippingAmount);
+  const shippingValue = (field: ShippingFieldParse) =>
+    field.kind === 'value' ? field.value : undefined;
 
-  const hasNational =
-    orderKind === 'PRODUCT' && items.some((item) => itemFulfillment(item) === 'NATIONAL');
-  const hasInternational =
-    orderKind === 'PRODUCT' && items.some((item) => itemFulfillment(item) === 'INTERNATIONAL');
-
-  const nationalShipping =
-    hasNational ? Number(nationalShippingAmount) || 0 : 0;
-  const internationalShipping =
-    hasInternational
-      ? Number(internationalShippingAmount) || setting('international_shipping_default', 150)
-      : 0;
-  const shipping = roundMoney(nationalShipping + internationalShipping);
-
-  // O frete pertence integralmente aos fornecedores. Quando a mesma modalidade
-  // de envio envolve mais de um fornecedor, o valor é rateado proporcionalmente
-  // ao subtotal dos itens de cada fornecedor nessa modalidade.
-  const shippingBySupplier = new Map<string, number>();
-  const allocateShipping = (fulfillmentType: FulfillmentType, amount: number) => {
-    if (amount <= 0) return;
-
-    const bases = new Map<string, number>();
-    items.forEach((item) => {
-      if (itemFulfillment(item) !== fulfillmentType || !item.supplierSubaccountId) return;
-      const lineTotal = (Number(item.unitPrice) || 0) * item.quantity;
-      bases.set(
-        item.supplierSubaccountId,
-        (bases.get(item.supplierSubaccountId) || 0) + lineTotal,
-      );
-    });
-
-    const entries = Array.from(bases.entries());
-    const totalBasis = entries.reduce((sum, [, basis]) => sum + basis, 0);
-    if (entries.length === 0 || totalBasis <= 0) return;
-
-    let allocated = 0;
-    entries.forEach(([supplierId, basis], index) => {
-      const remaining = roundMoney(amount - allocated);
-      const proportional = roundMoney((amount * basis) / totalBasis);
-      const share =
-        index === entries.length - 1 ? remaining : Math.min(proportional, remaining);
-
-      allocated = roundMoney(allocated + share);
-      shippingBySupplier.set(
-        supplierId,
-        roundMoney((shippingBySupplier.get(supplierId) || 0) + share),
-      );
-    });
-  };
-
-  allocateShipping('NATIONAL', nationalShipping);
-  allocateShipping('INTERNATIONAL', internationalShipping);
-
-  const splitRows: SplitRow[] = [];
-  if (orderKind === 'PRODUCT') {
-    const supplierBases = new Map<string, number>();
-    items.forEach((item) => {
-      if (!item.supplierSubaccountId) return;
-      const lineTotal = (Number(item.unitPrice) || 0) * item.quantity;
-      supplierBases.set(
-        item.supplierSubaccountId,
-        (supplierBases.get(item.supplierSubaccountId) || 0) + lineTotal,
-      );
-    });
-
-    Array.from(supplierBases.entries()).forEach(([id, basis]) => {
-      splitRows.push({
-        id,
-        name: suppliers.find((supplier) => supplier.id === id)?.name || 'Fornecedor',
-        recipientType: 'SUPPLIER',
-        basis,
-        defaultPercentage: supplierDefaultPct,
-        shippingAmount: shippingBySupplier.get(id) || 0,
-      });
-    });
-  }
-
-  if (doctorSubaccountId) {
-    splitRows.push({
-      id: doctorSubaccountId,
-      name: doctors.find((doctor) => doctor.id === doctorSubaccountId)?.name || 'Médico',
-      recipientType: 'DOCTOR',
-      basis: subtotal,
-      defaultPercentage:
-        orderKind === 'PRODUCT' ? productDoctorDefaultPct : consultationDoctorDefaultPct,
-      shippingAmount: 0,
-    });
-  }
-
-  const computedSplits = splitRows.map((row) => {
-    const draft = splitDrafts[row.id] ?? {
-      mode: 'PERCENTAGE' as const,
-      value: String(row.defaultPercentage),
-    };
-    const rawValue = Number(draft.value) || 0;
-    const commercialValue = roundMoney(
-      draft.mode === 'PERCENTAGE' ? (row.basis * rawValue) / 100 : rawValue,
-    );
-    const shippingValue = row.recipientType === 'SUPPLIER' ? row.shippingAmount : 0;
-    const calculatedValue = roundMoney(commercialValue + shippingValue);
-    return { ...row, draft, rawValue, commercialValue, shippingValue, calculatedValue };
+  // Mesmas regras do backend, em centavos exatos (ver lib/charge-preview.ts).
+  const preview = computeChargePreview({
+    orderKind,
+    items: items.map((item) => ({
+      quantity: item.quantity,
+      unitPrice: item.unitPrice,
+      fulfillment: orderKind === 'PRODUCT' ? itemFulfillment(item) : null,
+      supplierId: orderKind === 'PRODUCT' && !item.canfy ? item.supplierSubaccountId || null : null,
+    })),
+    doctorId: doctorSubaccountId || null,
+    splitDrafts,
+    percentages: {
+      productSupplier: supplierDefaultPct,
+      productDoctor: productDoctorDefaultPct,
+      consultationDoctor: consultationDoctorDefaultPct,
+    },
+    shipping: {
+      national: shippingValue(nationalShippingField),
+      international: shippingValue(internationalShippingField),
+      canfy: shippingValue(canfyShippingField),
+      internationalDefault: internationalShippingDefault,
+    },
+    discount: { type: discountType, value: discountValue || 0 },
   });
 
-  const commercialDistributed = roundMoney(
-    computedSplits.reduce((sum, split) => sum + split.commercialValue, 0),
-  );
-  const distributed = roundMoney(
-    computedSplits.reduce((sum, split) => sum + split.calculatedValue, 0),
-  );
-  const platformMarginBeforeDiscount = roundMoney(subtotal - commercialDistributed);
-  const maxDiscountWithoutReducingSplits = Math.max(0, platformMarginBeforeDiscount);
+  const { subtotal, hasNational, hasInternational, hasCanfy } = preview;
+  const shipping = preview.shipping.total;
+  const canfyShipping = preview.shipping.canfy;
 
+  const splitRows: SplitRow[] = preview.splits.map((split) => ({
+    id: split.id,
+    name:
+      split.recipientType === 'DOCTOR'
+        ? doctors.find((doctor) => doctor.id === split.id)?.name || 'Médico'
+        : suppliers.find((supplier) => supplier.id === split.id)?.name || 'Fornecedor',
+    recipientType: split.recipientType,
+    basis: split.basis,
+    defaultPercentage: split.defaultPercentage,
+    shippingAmount: split.shippingValue,
+  }));
+
+  const computedSplits = preview.splits.map((split, index) => ({
+    ...splitRows[index],
+    draft: splitDrafts[split.id] ?? {
+      mode: 'PERCENTAGE' as const,
+      value: String(split.defaultPercentage),
+    },
+    rawValue: split.rawValue,
+    commercialValue: split.commercialValue,
+    shippingValue: split.shippingValue,
+    calculatedValue: split.calculatedValue,
+  }));
+
+  // Remove rascunhos de destinatários que deixaram a cobrança (ex.: item que
+  // passou a ser Canfy), para não reaparecerem com valores antigos.
+  const splitRowIdsKey = splitRows.map((row) => row.id).join('|');
+  useEffect(() => {
+    const activeIds = new Set(splitRowIdsKey ? splitRowIdsKey.split('|') : []);
+    setSplitDrafts((current) => {
+      const stale = Object.keys(current).filter((id) => !activeIds.has(id));
+      if (stale.length === 0) return current;
+      const next = { ...current };
+      stale.forEach((id) => delete next[id]);
+      return next;
+    });
+  }, [splitRowIdsKey]);
+
+  const commercialDistributed = preview.commercialDistributed;
+  const maxDiscountWithoutReducingSplits = preview.maxDiscount;
   const discountRaw = Number(discountValue) || 0;
-  const discountAmount = roundMoney(
-    discountType === 'PERCENTAGE'
-      ? (subtotal * discountRaw) / 100
-      : discountType === 'FIXED'
-        ? discountRaw
-        : 0,
-  );
-
-  const total = roundMoney(subtotal - discountAmount + shipping);
-  const mainValue = roundMoney(total - distributed);
+  const discountAmount = preview.discountAmount;
+  const total = preview.total;
+  const mainValue = preview.mainValue;
 
   const reset = () => {
     setShowForm(false);
@@ -455,6 +425,7 @@ export default function ChargesPage() {
     setDiscountValue('');
     setNationalShippingAmount('');
     setInternationalShippingAmount('');
+    setCanfyShippingAmount('');
     setMaxInstallments(1);
     setExpiresAt('');
     setDescription('');
@@ -469,6 +440,7 @@ export default function ChargesPage() {
     setDiscountValue('');
     setNationalShippingAmount('');
     setInternationalShippingAmount('');
+    setCanfyShippingAmount('');
   };
 
   const updateItem = (index: number, patch: Partial<Item>) => {
@@ -485,6 +457,7 @@ export default function ChargesPage() {
         unitPrice: '',
         supplierSubaccountId: '',
         productType: '',
+        canfy: false,
       });
       return;
     }
@@ -498,6 +471,8 @@ export default function ChargesPage() {
       unitPrice: product.priceBrl == null ? '' : String(product.priceBrl),
       supplierSubaccountId: product.supplierSubaccountId || '',
       productType: product.productType || '',
+      // Produto do catálogo nunca é Canfy.
+      canfy: false,
     });
   };
 
@@ -584,8 +559,12 @@ export default function ChargesPage() {
         toast.error('Selecione o tipo de produto do item ' + (index + 1));
         return;
       }
+      if (orderKind === 'PRODUCT' && item.canfy) {
+        // Item Canfy: sem fornecedor externo; o backend valida a modalidade.
+        continue;
+      }
       if (orderKind === 'PRODUCT' && !item.supplierSubaccountId) {
-        toast.error('Selecione o fornecedor do item ' + (index + 1));
+        toast.error('Selecione o fornecedor ou a modalidade Canfy do item ' + (index + 1));
         return;
       }
       if (orderKind === 'PRODUCT') {
@@ -604,6 +583,18 @@ export default function ChargesPage() {
           return;
         }
       }
+    }
+
+    const invalidShipping = [
+      hasNational && nationalShippingField.kind === 'invalid' ? 'nacional' : null,
+      hasInternational && internationalShippingField.kind === 'invalid' ? 'internacional' : null,
+      hasCanfy && canfyShippingField.kind === 'invalid' ? 'Canfy' : null,
+    ].find(Boolean);
+    if (invalidShipping) {
+      toast.error(
+        'Frete ' + invalidShipping + ' inválido: informe um valor não negativo com até 2 casas decimais',
+      );
+      return;
     }
 
     for (const split of computedSplits) {
@@ -661,7 +652,10 @@ export default function ChargesPage() {
         productType:
           orderKind === 'PRODUCT' && !item.productId ? item.productType : undefined,
         supplierSubaccountId:
-          orderKind === 'PRODUCT' && !item.productId ? item.supplierSubaccountId : undefined,
+          orderKind === 'PRODUCT' && !item.productId && !item.canfy
+            ? item.supplierSubaccountId
+            : undefined,
+        fulfillmentType: orderKind === 'PRODUCT' && item.canfy ? 'CANFY' : undefined,
       })),
       splits: computedSplits.map((split) => ({
         subaccountId: split.id,
@@ -671,10 +665,10 @@ export default function ChargesPage() {
       doctorSubaccountId: doctorSubaccountId || undefined,
       discountType,
       discountValue: discountType === 'NONE' ? 0 : discountRaw,
-      nationalShippingAmount: hasNational ? Number(nationalShippingAmount) || 0 : undefined,
-      internationalShippingAmount: hasInternational
-        ? Number(internationalShippingAmount) || setting('international_shipping_default', 150)
-        : undefined,
+      nationalShippingAmount: hasNational ? preview.shipping.national : undefined,
+      // Zero explícito é respeitado; vazio usa o padrão configurado.
+      internationalShippingAmount: hasInternational ? preview.shipping.international : undefined,
+      canfyShippingAmount: hasCanfy ? canfyShipping : undefined,
       maxInstallments,
       expiresAt: expiresAt || undefined,
       description: description.trim() || undefined,
@@ -908,18 +902,28 @@ export default function ChargesPage() {
                         <select
                           className="border rounded-lg px-3 py-2 text-sm disabled:bg-gray-100 disabled:text-gray-600"
                           disabled={Boolean(catalog)}
-                          value={item.supplierSubaccountId}
+                          value={item.canfy ? CANFY_OPTION : item.supplierSubaccountId}
                           onChange={(event) =>
-                            updateItem(index, { supplierSubaccountId: event.target.value })
+                            updateItem(
+                              index,
+                              event.target.value === CANFY_OPTION
+                                ? { canfy: true, supplierSubaccountId: '' }
+                                : { canfy: false, supplierSubaccountId: event.target.value },
+                            )
                           }
                         >
                           <option value="">Fornecedor *</option>
-                          {suppliers.map((supplier) => (
-                            <option key={supplier.id} value={supplier.id}>
-                              {supplier.name}
-                              {!supplier.fulfillmentType ? ' — modalidade pendente' : ''}
-                            </option>
-                          ))}
+                          {(canfyEnabled || item.canfy) && !catalog && (
+                            <option value={CANFY_OPTION}>Canfy — sem fornecedor externo</option>
+                          )}
+                          <optgroup label="Fornecedores">
+                            {suppliers.map((supplier) => (
+                              <option key={supplier.id} value={supplier.id}>
+                                {supplier.name}
+                                {!supplier.fulfillmentType ? ' — modalidade pendente' : ''}
+                              </option>
+                            ))}
+                          </optgroup>
                         </select>
                       </>
                     )}
@@ -927,7 +931,9 @@ export default function ChargesPage() {
 
                   <div className="flex flex-wrap items-center justify-between gap-2 text-sm">
                     <div className="text-xs text-gray-500">
-                      {catalog?.supplier?.fulfillmentType === 'NATIONAL'
+                      {item.canfy && !catalog
+                        ? 'Modalidade: Canfy (sem fornecedor externo, conta principal)'
+                        : catalog?.supplier?.fulfillmentType === 'NATIONAL'
                         ? 'Modalidade: 🇧🇷 Nacional'
                         : catalog?.supplier?.fulfillmentType === 'INTERNATIONAL'
                           ? 'Modalidade: 🌎 Internacional'
@@ -982,15 +988,19 @@ export default function ChargesPage() {
               <p className="text-xs text-gray-500 mt-1">
                 Ajuste cada destinatário em % ou R$. Os percentuais de fornecedor usam
                 apenas os itens daquele fornecedor; o médico usa o subtotal e é opcional.
-                O frete é somado integralmente ao repasse do(s) fornecedor(es).
+                Os fretes Nacional e Internacional são somados ao repasse do(s)
+                fornecedor(es); o frete Canfy permanece na conta principal. Itens Canfy
+                não geram repasse a fornecedor.
               </p>
             </div>
 
             {splitRows.length === 0 ? (
               <div className="rounded-lg bg-gray-50 p-3 text-sm text-gray-500">
-                {orderKind === 'PRODUCT'
-                  ? 'Selecione o fornecedor obrigatório do(s) item(ns). O médico é opcional.'
-                  : 'Médico opcional. Sem seleção, não haverá split médico.'}
+                {orderKind !== 'PRODUCT'
+                  ? 'Médico opcional. Sem seleção, não haverá split médico.'
+                  : items.every((item) => item.canfy || item.supplierSubaccountId)
+                    ? 'Nenhum repasse a terceiros nesta cobrança.'
+                    : 'Selecione o fornecedor ou a modalidade Canfy do(s) item(ns). O médico é opcional.'}
               </div>
             ) : (
               <div className="space-y-2">
@@ -1132,9 +1142,22 @@ export default function ChargesPage() {
                 onChange={(event) => setInternationalShippingAmount(event.target.value)}
                 placeholder={
                   'Frete internacional (padrão ' +
-                  money(setting('international_shipping_default', 150)) +
+                  money(internationalShippingDefault) +
                   ')'
                 }
+              />
+            )}
+
+            {hasCanfy && (
+              <input
+                className="border rounded-lg px-3 py-2 text-sm"
+                type="number"
+                min="0"
+                step="0.01"
+                value={canfyShippingAmount}
+                onChange={(event) => setCanfyShippingAmount(event.target.value)}
+                placeholder="Frete Canfy R$ (padrão R$ 0,00)"
+                title="O frete Canfy permanece integralmente na conta principal"
               />
             )}
           </section>
@@ -1170,6 +1193,12 @@ export default function ChargesPage() {
                   <span>Frete</span>
                   <strong>{money(shipping)}</strong>
                 </div>
+                {hasCanfy && (
+                  <div className="flex justify-between text-xs text-gray-500">
+                    <span>Frete Canfy (fica na conta principal)</span>
+                    <span>{money(canfyShipping)}</span>
+                  </div>
+                )}
                 <div className="flex justify-between border-t pt-2 text-base">
                   <span>Total</span>
                   <strong>{money(total)}</strong>
@@ -1210,9 +1239,10 @@ export default function ChargesPage() {
                   <strong>{money(mainValue)}</strong>
                 </div>
                 <p className="text-xs text-gray-500">
-                  O frete vai integralmente ao(s) fornecedor(es). Se houver mais de um
-                  fornecedor na mesma modalidade de envio, ele é rateado pelo valor dos
-                  itens. O desconto reduz apenas a margem da CanFy.
+                  Os fretes Nacional e Internacional vão integralmente ao(s) fornecedor(es).
+                  Se houver mais de um fornecedor na mesma modalidade de envio, o frete é
+                  rateado pelo valor dos itens. O frete Canfy permanece na conta principal.
+                  O desconto reduz apenas a margem da CanFy.
                 </p>
               </div>
             </div>

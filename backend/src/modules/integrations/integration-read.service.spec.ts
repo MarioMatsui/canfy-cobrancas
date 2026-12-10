@@ -321,6 +321,85 @@ describe('IntegrationReadService', () => {
     expect(result.pagination.total).toBe(1);
   });
 
+  it('serializa item Canfy de venda paga com supplier nulo e modalidade CANFY', async () => {
+    const chargeId = '12121212-1212-4121-8121-121212121212';
+    prisma.$queryRaw
+      .mockResolvedValueOnce([{ id: chargeId, paidAt: new Date('2026-12-10T12:00:00Z'), paidPaymentsCount: 1 }])
+      .mockResolvedValueOnce([{ salesCount: 1, grossRevenue: '250.00', averageTicket: '250.00', itemsSold: 2 }]);
+    prisma.charge.findMany.mockResolvedValue([
+      {
+        id: chargeId,
+        customerId: null,
+        customerName: 'Cliente Teste',
+        customerEmail: null,
+        customerCpfCnpj: null,
+        orderKind: 'PRODUCT',
+        orderStatus: 'PAID',
+        subtotal: new Prisma.Decimal('200.00'),
+        discountAmount: new Prisma.Decimal('0'),
+        shippingAmount: new Prisma.Decimal('50.00'),
+        totalAmount: new Prisma.Decimal('250.00'),
+        createdAt: new Date('2026-12-10T11:00:00Z'),
+        customer: null,
+        items: [
+          {
+            id: '13131313-1313-4131-8131-131313131313',
+            productName: 'Produto nacional',
+            productSku: null,
+            productType: 'OIL',
+            quantity: 1,
+            unitPrice: new Prisma.Decimal('100.00'),
+            lineTotal: new Prisma.Decimal('100.00'),
+            fulfillmentType: 'NATIONAL',
+            supplier: { id: '14141414-1414-4141-8141-141414141414', name: 'Fornecedor A' },
+          },
+          {
+            id: '15151515-1515-4151-8151-151515151515',
+            productName: 'Produto Canfy',
+            productSku: null,
+            productType: 'OIL',
+            quantity: 1,
+            unitPrice: new Prisma.Decimal('100.00'),
+            lineTotal: new Prisma.Decimal('100.00'),
+            fulfillmentType: 'CANFY',
+            supplier: null,
+          },
+        ],
+        payments: [
+          {
+            id: '16161616-1616-4161-8161-161616161616',
+            provider: 'ASAAS',
+            billingType: 'PIX',
+            status: 'RECEIVED',
+            amount: new Prisma.Decimal('250.00'),
+            installments: 1,
+            paidAt: new Date('2026-12-10T12:00:00Z'),
+            netValue: new Prisma.Decimal('248.01'),
+            createdAt: new Date('2026-12-10T11:01:00Z'),
+          },
+        ],
+        createdByIntegration: null,
+        createdBy: null,
+      },
+    ]);
+
+    const result = await service.listCharges({ page: 1, limit: 25 });
+
+    expect(result.data[0].items).toEqual([
+      expect.objectContaining({ fulfillmentType: 'NATIONAL', supplier: { id: '14141414-1414-4141-8141-141414141414', name: 'Fornecedor A' } }),
+      expect.objectContaining({ name: 'Produto Canfy', fulfillmentType: 'CANFY', supplier: null }),
+    ]);
+    expect(result.data[0].totals).toEqual(expect.objectContaining({ shipping: '50.00', total: '250.00' }));
+  });
+
+  it('nunca expõe CANFY como modalidade de fornecedor (falha explícita em dado inconsistente)', async () => {
+    prisma.subaccount.findMany.mockResolvedValue([
+      { id: '17171717-1717-4171-8171-171717171717', name: 'Inconsistente', active: true, fulfillmentType: 'CANFY' },
+    ]);
+    prisma.subaccount.count.mockResolvedValue(1);
+    await expect(service.listSuppliers({})).rejects.toThrow('CANFY');
+  });
+
   it('aplica filtros de vendas na consulta server-side', async () => {
     prisma.$queryRaw
       .mockResolvedValueOnce([])

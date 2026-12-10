@@ -1,8 +1,9 @@
 export type PublicOrderKind = 'PRODUCT' | 'CONSULTATION';
 export type PublicOrderStatus = 'READY' | 'PENDING_PAYMENT' | 'PAID';
-export type PublicFulfillmentType = 'NATIONAL' | 'INTERNATIONAL';
+/** CANFY: item avulso operado pela própria Canfy, sem fornecedor externo. */
+export type PublicFulfillmentType = 'NATIONAL' | 'INTERNATIONAL' | 'CANFY';
 export type PublicProductType = 'OIL' | 'GUMMY' | 'CAPSULE' | 'CREAM' | 'NASAL_SPRAY';
-export type PublicShipmentType = 'NATIONAL' | 'INTERNATIONAL';
+export type PublicShipmentType = 'NATIONAL' | 'INTERNATIONAL' | 'CANFY';
 export type PaymentMethod = 'PIX' | 'CARD';
 export type PublicPaymentStatus = 'PENDING' | 'CONFIRMED' | 'RECEIVED' | 'OVERDUE';
 

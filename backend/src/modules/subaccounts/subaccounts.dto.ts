@@ -1,7 +1,16 @@
 import { IsString, IsEmail, IsOptional, IsBoolean, IsNumber, IsEnum, Min } from 'class-validator';
 import { ApiProperty, ApiPropertyOptional } from '@nestjs/swagger';
 import { Type, Transform } from 'class-transformer';
-import { FulfillmentType } from '@prisma/client';
+
+/**
+ * Modalidades aceitas para fornecedores externos. CANFY é uma modalidade
+ * exclusiva de itens avulsos de cobrança e nunca pode ser atribuída a uma
+ * subconta (também bloqueado por CHECK no banco).
+ */
+export enum SupplierFulfillmentTypeDto {
+  NATIONAL = 'NATIONAL',
+  INTERNATIONAL = 'INTERNATIONAL',
+}
 
 export enum SubaccountTypeDto {
   DOCTOR = 'DOCTOR',
@@ -31,12 +40,12 @@ export class CreateSubaccountDto {
   type!: SubaccountTypeDto;
 
   @ApiPropertyOptional({
-    enum: FulfillmentType,
+    enum: SupplierFulfillmentTypeDto,
     description: 'Metadado interno Canfy. Obrigatório quando type=SUPPLIER; não é enviado ao Asaas.',
   })
   @IsOptional()
-  @IsEnum(FulfillmentType)
-  fulfillmentType?: FulfillmentType;
+  @IsEnum(SupplierFulfillmentTypeDto)
+  fulfillmentType?: SupplierFulfillmentTypeDto;
 
   @ApiProperty({ example: 'joao@email.com' })
   @IsEmail()
@@ -121,14 +130,14 @@ export class UpdateSubaccountMetadataDto {
   type?: SubaccountTypeDto;
 
   @ApiPropertyOptional({
-    enum: FulfillmentType,
+    enum: SupplierFulfillmentTypeDto,
     nullable: true,
     description:
       'Modalidade interna do fornecedor. Obrigatória para SUPPLIER e deve ser nula para DOCTOR/OTHER.',
   })
   @IsOptional()
-  @IsEnum(FulfillmentType)
-  fulfillmentType?: FulfillmentType | null;
+  @IsEnum(SupplierFulfillmentTypeDto)
+  fulfillmentType?: SupplierFulfillmentTypeDto | null;
 }
 
 export class ListSubaccountsDto {
@@ -194,12 +203,12 @@ export class LinkExistingSubaccountDto {
   email?: string;
 
   @ApiPropertyOptional({
-    enum: FulfillmentType,
+    enum: SupplierFulfillmentTypeDto,
     description: 'Metadado interno Canfy. Obrigatório quando type=SUPPLIER; não é enviado ao Asaas.',
   })
   @IsOptional()
-  @IsEnum(FulfillmentType)
-  fulfillmentType?: FulfillmentType;
+  @IsEnum(SupplierFulfillmentTypeDto)
+  fulfillmentType?: SupplierFulfillmentTypeDto;
 
   @ApiPropertyOptional({ enum: SubaccountTypeDto, default: 'OTHER', description: 'Tipo: DOCTOR, SUPPLIER ou OTHER' })
   @IsOptional()

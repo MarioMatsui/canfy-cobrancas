@@ -19,10 +19,16 @@ import { PrismaService } from '../../common/prisma/prisma.service';
 import {DOCTOR_FINANCIAL_ELIGIBILITY} from '../doctors/doctor-financial-eligibility';
 import { ExchangeRateService } from '../../common/exchange-rate/exchange-rate.service';
 import {
+  fulfillmentOfShipment,
+  requireSupplierFulfillment,
+  shippingRecipient,
+} from '../../common/fulfillment/fulfillment';
+import {
   ChargeSplitRuleDto,
   CreateChargeDto,
   CreateChargeItemDto,
   DiscountTypeDto,
+  FulfillmentTypeDto,
   ListChargesDto,
   ProductTypeDto,
 } from './charges.dto';
@@ -32,6 +38,8 @@ type Rules = {
   productDoctor: Prisma.Decimal;
   consultationDoctor: Prisma.Decimal;
   internationalShipping: Prisma.Decimal;
+  /** Chave canfy_fulfillment_enabled: só o valor exato 'true' habilita NOVOS itens Canfy. */
+  canfyEnabled: boolean;
   expirationDays: number;
   checkoutBaseUrl: string;
 };
@@ -50,6 +58,18 @@ type Item = {
   exchangeRate: Prisma.Decimal | null;
   supplierSubaccountId: string | null;
   fulfillmentType: FulfillmentType;
+};
+
+type ShippingRow = { type: ShipmentType; amount: Prisma.Decimal; source: QuoteSource };
+
+type ShippingCalculation = {
+  rows: ShippingRow[];
+  /** Soma de todas as linhas de frete (entra no total da cobrança). */
+  total: Prisma.Decimal;
+  /** Frete Nacional + Internacional: integralmente repassado aos fornecedores. */
+  supplierTotal: Prisma.Decimal;
+  /** Frete Canfy: permanece integralmente na conta principal. */
+  mainAccountTotal: Prisma.Decimal;
 };
 
 type CalculatedSplit = {
@@ -98,7 +118,7 @@ export class ChargesService {
     const rules = await this.loadRules();
     const orderKind = dto.orderKind as OrderKind;
     const cpfCnpj = this.normalizeCpfCnpj(dto.customerCpfCnpj);
-    const items = await this.resolveItems(dto.items, orderKind);
+    const items = await this.resolveItems(dto.items, orderKind, rules);
     const subtotal = this.sum(items.map((item) => item.lineTotal));
 
     let doctor: { id: string; name: string; walletId: string | null } | null = null;
@@ -149,10 +169,31 @@ export class ChargesService {
     const totalAmount = this.money(subtotal.minus(discount.amount).plus(shipping.total));
     if (totalAmount.lte(0)) throw new BadRequestException('O total da cobrança deve ser maior que zero');
 
+    // Invariantes de conservação. O frete se divide em duas partes disjuntas:
+    // Nacional/Internacional pertencem 100% aos fornecedores da modalidade;
+    // Canfy pertence 100% à conta principal e nunca compõe repasse.
+    if (!shipping.total.eq(this.money(shipping.supplierTotal.plus(shipping.mainAccountTotal)))) {
+      throw new BadRequestException('Composição de frete inconsistente nesta cobrança');
+    }
+
+    const shippingDistributed = this.sum(splits.map((split) => split.shippingValue));
+    if (!shippingDistributed.eq(shipping.supplierTotal)) {
+      throw new BadRequestException(
+        'Não foi possível distribuir integralmente o frete Nacional/Internacional entre os fornecedores',
+      );
+    }
+    if (
+      splits.some(
+        (split) => split.recipientType !== SplitRecipientType.SUPPLIER && !split.shippingValue.isZero(),
+      )
+    ) {
+      throw new BadRequestException('Somente fornecedores podem receber repasse de frete');
+    }
+
     // calculatedValue já inclui, para fornecedores, a parcela de frete que lhes
-    // pertence. Portanto o total de repasses deve ser comercial + 100% do frete.
+    // pertence. O total repassado a terceiros é comercial + frete de fornecedores.
     const distributed = this.sum(splits.map((split) => split.calculatedValue));
-    const expectedDistributed = this.money(commercialDistributed.plus(shipping.total));
+    const expectedDistributed = this.money(commercialDistributed.plus(shipping.supplierTotal));
     if (!distributed.eq(expectedDistributed)) {
       throw new BadRequestException('Não foi possível distribuir integralmente o frete entre os fornecedores');
     }
@@ -160,6 +201,15 @@ export class ChargesService {
     const mainAccountValue = this.money(totalAmount.minus(distributed));
     if (mainAccountValue.lt(0)) {
       throw new BadRequestException('Os repasses desta cobrança deixam a conta principal com valor negativo');
+    }
+
+    // Saldo residual bruto da conta principal (antes das taxas do Asaas) =
+    // margem comercial após desconto + frete Canfy. Equivalência obrigatória.
+    const expectedMainAccountValue = this.money(
+      platformMarginBeforeDiscount.minus(discount.amount).plus(shipping.mainAccountTotal),
+    );
+    if (!mainAccountValue.eq(expectedMainAccountValue)) {
+      throw new BadRequestException('Composição financeira inconsistente nesta cobrança');
     }
 
     const chargeId = randomUUID();
@@ -293,6 +343,7 @@ export class ChargesService {
       ' | total R$ ' + totalAmount.toFixed(2) +
       ' | repasses (com frete) R$ ' + distributed.toFixed(2) +
       ' | principal R$ ' + mainAccountValue.toFixed(2) +
+      ' (frete Canfy R$ ' + shipping.mainAccountTotal.toFixed(2) + ')' +
       ' | origem ' +
       (integrationContext ? 'integration:' + integrationContext.integrationId : 'user:' + createdByUserId) +
       ' | regras de repasse por cobrança | sem pagamento Asaas',
@@ -546,7 +597,11 @@ export class ChargesService {
     return charges.map((charge) => this.decorate(charge, baseUrl));
   }
 
-  private async resolveItems(input: CreateChargeItemDto[], orderKind: OrderKind): Promise<Item[]> {
+  private async resolveItems(
+    input: CreateChargeItemDto[],
+    orderKind: OrderKind,
+    rules: Pick<Rules, 'canfyEnabled'>,
+  ): Promise<Item[]> {
     const productIds = [
       ...new Set(input.map((item) => item.productId).filter((id): id is string => Boolean(id))),
     ];
@@ -567,6 +622,9 @@ export class ChargesService {
         ? [...new Set(
             input
               .map((entry) => {
+                // Item Canfy não tem fornecedor: nunca consulta subconta. Um
+                // payload Canfy com fornecedor é rejeitado adiante.
+                if (entry.fulfillmentType === FulfillmentTypeDto.CANFY) return null;
                 const product = entry.productId ? productsById.get(entry.productId) : undefined;
                 return product?.supplierSubaccountId ?? entry.supplierSubaccountId ?? null;
               })
@@ -607,7 +665,42 @@ export class ChargesService {
       let exchangeRate: Prisma.Decimal | null = null;
       let unitPrice = sourceUnitPrice;
 
-      if (orderKind === OrderKind.PRODUCT) {
+      const label = 'Item ' + (index + 1) + ' (' + name + ')';
+      const requestedFulfillment = entry.fulfillmentType ?? null;
+      const canfyRequested = requestedFulfillment === FulfillmentTypeDto.CANFY;
+
+      if (canfyRequested && orderKind !== OrderKind.PRODUCT) {
+        throw new BadRequestException(
+          label + ': a modalidade Canfy não se aplica a consultas médicas',
+        );
+      }
+
+      if (orderKind === OrderKind.PRODUCT && canfyRequested) {
+        // Modalidade Canfy: produto avulso operado pela conta principal, sem
+        // fornecedor externo. Exige seleção explícita; nunca é inferida.
+        if (product) {
+          throw new BadRequestException(
+            label + ': produtos do catálogo não podem usar a modalidade Canfy',
+          );
+        }
+        if (entry.supplierSubaccountId) {
+          throw new BadRequestException(
+            label + ': a modalidade Canfy não pode ter fornecedor externo. ' +
+              'Remova o fornecedor ou escolha a modalidade do fornecedor.',
+          );
+        }
+        if (!rules.canfyEnabled) {
+          throw new BadRequestException(
+            label + ': a modalidade Canfy está desabilitada (configuração canfy_fulfillment_enabled)',
+          );
+        }
+        if (!entry.productType) {
+          throw new BadRequestException(label + ': informe o tipo do produto');
+        }
+        productType = entry.productType;
+        supplierSubaccountId = null;
+        fulfillmentType = FulfillmentType.CANFY;
+      } else if (orderKind === OrderKind.PRODUCT) {
         if (product) {
           if (!product.productType) {
             throw new BadRequestException(
@@ -642,7 +735,8 @@ export class ChargesService {
           }
           if (!entry.supplierSubaccountId) {
             throw new BadRequestException(
-              'Item ' + (index + 1) + ' (' + name + '): informe o fornecedor',
+              'Item ' + (index + 1) + ' (' + name + '): informe o fornecedor ' +
+                '(ou selecione explicitamente a modalidade Canfy)',
             );
           }
           productType = entry.productType;
@@ -682,7 +776,19 @@ export class ChargesService {
           );
         }
 
-        fulfillmentType = supplier.fulfillmentType;
+        fulfillmentType = requireSupplierFulfillment(
+          supplier.fulfillmentType,
+          'fornecedor "' + supplier.name + '"',
+        );
+
+        // Modalidade explícita no payload nunca sobrescreve a do fornecedor:
+        // divergência é rejeitada em vez de ignorada.
+        if (requestedFulfillment && requestedFulfillment !== fulfillmentType) {
+          throw new BadRequestException(
+            label + ': a modalidade informada (' + requestedFulfillment +
+              ') diverge da modalidade do fornecedor "' + supplier.name + '" (' + fulfillmentType + ')',
+          );
+        }
 
         if (product) {
           const expectedCurrency =
@@ -767,24 +873,43 @@ export class ChargesService {
     return { type, value, amount };
   }
 
-  private calculateShipping(dto: CreateChargeDto, orderKind: OrderKind, items: Item[], rules: Rules) {
-    const rows: Array<{ type: ShipmentType; amount: Prisma.Decimal; source: QuoteSource }> = [];
+  private calculateShipping(
+    dto: CreateChargeDto,
+    orderKind: OrderKind,
+    items: Item[],
+    rules: Pick<Rules, 'internationalShipping'>,
+  ): ShippingCalculation {
+    const rows: ShippingRow[] = [];
 
     if (orderKind === OrderKind.CONSULTATION) {
-      if ((dto.nationalShippingAmount ?? 0) > 0 || (dto.internationalShippingAmount ?? 0) > 0) {
+      if (
+        (dto.nationalShippingAmount ?? 0) > 0 ||
+        (dto.internationalShippingAmount ?? 0) > 0 ||
+        (dto.canfyShippingAmount ?? 0) > 0
+      ) {
         throw new BadRequestException('Consulta médica não deve possuir frete');
       }
-      return { rows, total: this.money(0) };
+      return this.summarizeShipping(rows);
     }
 
     const national = items.some((item) => item.fulfillmentType === FulfillmentType.NATIONAL);
     const international = items.some((item) => item.fulfillmentType === FulfillmentType.INTERNATIONAL);
+    const canfy = items.some((item) => item.fulfillmentType === FulfillmentType.CANFY);
 
     if (!national && (dto.nationalShippingAmount ?? 0) > 0) {
       throw new BadRequestException('Frete nacional informado, mas o pedido não possui item nacional');
     }
     if (!international && (dto.internationalShippingAmount ?? 0) > 0) {
       throw new BadRequestException('Frete internacional informado, mas o pedido não possui item internacional');
+    }
+    if (!canfy && (dto.canfyShippingAmount ?? 0) > 0) {
+      throw new BadRequestException('Frete Canfy informado, mas o pedido não possui item Canfy');
+    }
+    if (dto.canfyShippingAmount !== undefined && dto.canfyShippingAmount !== null) {
+      const raw = new Prisma.Decimal(dto.canfyShippingAmount);
+      if (!raw.isFinite() || raw.lt(0) || !raw.eq(this.money(raw))) {
+        throw new BadRequestException('Frete Canfy inválido: informe um valor em reais, não negativo, com até 2 casas');
+      }
     }
 
     if (national) {
@@ -801,23 +926,44 @@ export class ChargesService {
         source: QuoteSource.FIXED,
       });
     }
+    if (canfy) {
+      // Valor agregado único para todos os itens Canfy. Ausente = R$ 0,00;
+      // nunca herda frete padrão nacional ou internacional.
+      rows.push({
+        type: ShipmentType.CANFY,
+        amount: this.money(dto.canfyShippingAmount ?? 0),
+        source: QuoteSource.MANUAL,
+      });
+    }
 
-    return { rows, total: this.sum(rows.map((row) => row.amount)) };
+    return this.summarizeShipping(rows);
   }
 
-  private allocateShippingToSuppliers(
-    items: Item[],
-    rows: Array<{ type: ShipmentType; amount: Prisma.Decimal; source: QuoteSource }>,
-  ) {
+  private summarizeShipping(rows: ShippingRow[]): ShippingCalculation {
+    const supplierRows: Prisma.Decimal[] = [];
+    const mainAccountRows: Prisma.Decimal[] = [];
+    for (const row of rows) {
+      if (row.amount.lt(0)) throw new BadRequestException('Frete não pode ser negativo');
+      if (shippingRecipient(row.type) === 'SUPPLIERS') supplierRows.push(row.amount);
+      else mainAccountRows.push(row.amount);
+    }
+    return {
+      rows,
+      total: this.sum(rows.map((row) => row.amount)),
+      supplierTotal: this.sum(supplierRows),
+      mainAccountTotal: this.sum(mainAccountRows),
+    };
+  }
+
+  private allocateShippingToSuppliers(items: Item[], rows: ShippingRow[]) {
     const allocations = new Map<string, Prisma.Decimal>();
 
     for (const row of rows) {
+      // Frete Canfy pertence à conta principal: nunca é rateado entre fornecedores.
+      if (shippingRecipient(row.type) !== 'SUPPLIERS') continue;
       if (row.amount.lte(0)) continue;
 
-      const fulfillmentType =
-        row.type === ShipmentType.INTERNATIONAL
-          ? FulfillmentType.INTERNATIONAL
-          : FulfillmentType.NATIONAL;
+      const fulfillmentType = fulfillmentOfShipment(row.type);
 
       const supplierBases = new Map<string, Prisma.Decimal>();
       for (const item of items) {
@@ -1003,6 +1149,7 @@ export class ChargesService {
       'product_doctor_percentage',
       'consultation_doctor_percentage',
       'international_shipping_default',
+      'canfy_fulfillment_enabled',
       'charge_link_expiration_days',
       'checkout_base_url',
     ];
@@ -1014,6 +1161,7 @@ export class ChargesService {
       productDoctor: this.settingPercent(map, 'product_doctor_percentage', 5),
       consultationDoctor: this.settingPercent(map, 'consultation_doctor_percentage', 85),
       internationalShipping: this.money(map.get('international_shipping_default') ?? '150'),
+      canfyEnabled: map.get('canfy_fulfillment_enabled')?.trim() === 'true',
       expirationDays: Number(map.get('charge_link_expiration_days') ?? 7),
       checkoutBaseUrl: map.get('checkout_base_url') ?? 'https://pagar.canfy.com.br',
     };

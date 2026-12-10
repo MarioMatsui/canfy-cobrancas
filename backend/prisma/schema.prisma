@@ -69,9 +69,15 @@ enum DiscountType {
   FIXED
 }
 
+/// Modalidade operacional.
+/// NATIONAL/INTERNATIONAL: fornecimento por fornecedor externo (subconta Asaas).
+/// CANFY: operação própria da conta principal, sem fornecedor externo. Válida
+/// SOMENTE em ChargeItem avulso; CHECKs no banco impedem CANFY em Subaccount
+/// e Product, e exigem supplier_subaccount_id NULL em charge_items CANFY.
 enum FulfillmentType {
   NATIONAL
   INTERNATIONAL
+  CANFY
 }
 
 enum ProductType {
@@ -102,9 +108,13 @@ enum PaymentStatus {
   CANCELLED
 }
 
+/// Frete agregado por modalidade. NATIONAL/INTERNATIONAL são repassados aos
+/// fornecedores da modalidade; CANFY permanece integralmente na conta principal.
+/// CANFY é uma classificação financeira: não implica logística/integração física.
 enum ShipmentType {
   NATIONAL
   INTERNATIONAL
+  CANFY
 }
 
 enum ShipmentStatus {

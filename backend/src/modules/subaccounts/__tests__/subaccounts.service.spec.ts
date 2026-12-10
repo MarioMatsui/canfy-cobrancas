@@ -3,6 +3,7 @@ import { FulfillmentType, SubaccountType } from '@prisma/client';
 import { AsaasService } from '../../../asaas/asaas.service';
 import { PrismaService } from '../../../common/prisma/prisma.service';
 import { SubaccountsService } from '../subaccounts.service';
+import { SupplierFulfillmentTypeDto } from '../subaccounts.dto';
 
 describe('SubaccountsService metadata local', () => {
   let service: SubaccountsService;
@@ -41,7 +42,7 @@ describe('SubaccountsService metadata local', () => {
 
     const result = await service.updateMetadata('supplier-1', {
       type: 'SUPPLIER' as any,
-      fulfillmentType: FulfillmentType.INTERNATIONAL,
+      fulfillmentType: SupplierFulfillmentTypeDto.INTERNATIONAL,
     });
 
     expect(asaas.put).not.toHaveBeenCalled();
@@ -49,7 +50,7 @@ describe('SubaccountsService metadata local', () => {
       where: { id: 'supplier-1' },
       data: {
         type: SubaccountType.SUPPLIER,
-        fulfillmentType: FulfillmentType.INTERNATIONAL,
+        fulfillmentType: SupplierFulfillmentTypeDto.INTERNATIONAL,
       },
     });
     expect(result).not.toHaveProperty('apiKey');
@@ -93,7 +94,7 @@ describe('SubaccountsService metadata local', () => {
       base({type:SubaccountType.DOCTOR,fulfillmentType:null}),
     );
     await expect(service.updateMetadata('supplier-1',{
-      type:'SUPPLIER' as any, fulfillmentType:FulfillmentType.NATIONAL,
+      type:'SUPPLIER' as any, fulfillmentType:SupplierFulfillmentTypeDto.NATIONAL,
     })).rejects.toThrow('Subconta associada a médico ativo');
     expect(prisma.subaccount.update).not.toHaveBeenCalled();
   });
@@ -106,7 +107,7 @@ describe('SubaccountsService metadata local', () => {
     await expect(
       service.updateMetadata('supplier-1', {
         type: 'DOCTOR' as any,
-        fulfillmentType: FulfillmentType.NATIONAL,
+        fulfillmentType: SupplierFulfillmentTypeDto.NATIONAL,
       }),
     ).rejects.toBeInstanceOf(BadRequestException);
   });

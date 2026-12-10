@@ -2,9 +2,10 @@ import { ApiProperty, ApiPropertyOptional } from '@nestjs/swagger';
 
 export type PublicOrderKind = 'PRODUCT' | 'CONSULTATION';
 export type PublicOrderStatus = 'READY' | 'PENDING_PAYMENT' | 'PAID';
-export type PublicFulfillmentType = 'NATIONAL' | 'INTERNATIONAL';
+/** CANFY: item avulso operado pela própria Canfy (sem fornecedor externo). */
+export type PublicFulfillmentType = 'NATIONAL' | 'INTERNATIONAL' | 'CANFY';
 export type PublicProductType = 'OIL' | 'GUMMY' | 'CAPSULE' | 'CREAM' | 'NASAL_SPRAY';
-export type PublicShipmentType = 'NATIONAL' | 'INTERNATIONAL';
+export type PublicShipmentType = 'NATIONAL' | 'INTERNATIONAL' | 'CANFY';
 export type PublicPaymentMethod = 'PIX' | 'CARD';
 export type PublicPaymentStatus = 'PENDING' | 'CONFIRMED' | 'RECEIVED' | 'OVERDUE';
 
@@ -21,7 +22,7 @@ export class PublicChargeItemDto {
   @ApiProperty({ example: 500 })
   lineTotal!: number;
 
-  @ApiPropertyOptional({ enum: ['NATIONAL', 'INTERNATIONAL'], example: 'NATIONAL' })
+  @ApiPropertyOptional({ enum: ['NATIONAL', 'INTERNATIONAL', 'CANFY'], example: 'NATIONAL' })
   fulfillmentType?: PublicFulfillmentType;
 
   @ApiPropertyOptional({
@@ -32,7 +33,7 @@ export class PublicChargeItemDto {
 }
 
 export class PublicChargeShipmentDto {
-  @ApiProperty({ enum: ['NATIONAL', 'INTERNATIONAL'], example: 'NATIONAL' })
+  @ApiProperty({ enum: ['NATIONAL', 'INTERNATIONAL', 'CANFY'], example: 'NATIONAL' })
   type!: PublicShipmentType;
 
   @ApiProperty({ example: 35 })
