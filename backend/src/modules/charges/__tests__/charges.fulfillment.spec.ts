@@ -59,17 +59,33 @@ describe('ChargesService supplier fulfillment', () => {
   });
 
   async function resolve(items: any[]) {
-    return (service as any).resolveItems(items, OrderKind.PRODUCT);
+    return (service as any).resolveItems(items, OrderKind.PRODUCT, { canfyEnabled: true });
   }
 
-  it('resolve NATIONAL pelo fornecedor e ignora sobrescrita enviada pela API', async () => {
+  it('resolve NATIONAL pelo fornecedor quando a modalidade é omitida', async () => {
     prisma.subaccount.findMany.mockResolvedValue([supplier()]);
 
-    const items = await resolve([
-      manualItem({ fulfillmentType: FulfillmentType.INTERNATIONAL }),
-    ]);
+    const items = await resolve([manualItem()]);
 
     expect(items[0].fulfillmentType).toBe(FulfillmentType.NATIONAL);
+  });
+
+  it('aceita modalidade explícita igual à do fornecedor', async () => {
+    prisma.subaccount.findMany.mockResolvedValue([supplier()]);
+
+    const items = await resolve([manualItem({ fulfillmentType: FulfillmentType.NATIONAL })]);
+
+    expect(items[0].fulfillmentType).toBe(FulfillmentType.NATIONAL);
+  });
+
+  // Antes, a modalidade enviada era ignorada silenciosamente. Agora uma
+  // divergência explícita é rejeitada (nunca sobrescreve o fornecedor).
+  it('rejeita modalidade explícita divergente da modalidade do fornecedor', async () => {
+    prisma.subaccount.findMany.mockResolvedValue([supplier()]);
+
+    await expect(
+      resolve([manualItem({ fulfillmentType: FulfillmentType.INTERNATIONAL })]),
+    ).rejects.toThrow('diverge da modalidade do fornecedor');
   });
 
   it('produto de catálogo usa o fornecedor, não Product.fulfillmentType', async () => {
@@ -87,13 +103,8 @@ describe('ChargesService supplier fulfillment', () => {
     ]);
     prisma.subaccount.findMany.mockResolvedValue([supplier()]);
 
-    const items = await resolve([
-      {
-        productId: 'product-1',
-        quantity: 1,
-        fulfillmentType: FulfillmentType.INTERNATIONAL,
-      },
-    ]);
+    // Product.fulfillmentType (legado, INTERNATIONAL) não influencia: vale o fornecedor.
+    const items = await resolve([{ productId: 'product-1', quantity: 1 }]);
 
     expect(items[0].supplierSubaccountId).toBe('supplier-1');
     expect(items[0].fulfillmentType).toBe(FulfillmentType.NATIONAL);

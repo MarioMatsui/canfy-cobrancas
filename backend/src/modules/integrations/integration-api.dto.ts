@@ -20,11 +20,18 @@ import {
   ValidateNested,
 } from 'class-validator';
 import {
+  CANFY_SHIPPING_DESCRIPTION,
   ChargeSplitRuleDto,
   DiscountTypeDto,
+  FulfillmentTypeDto,
+  ITEM_FULFILLMENT_DESCRIPTION,
   OrderKindDto,
   ProductTypeDto,
 } from '../charges/charges.dto';
+import {
+  SUPPLIER_FULFILLMENT_TYPES,
+  SupplierFulfillmentType,
+} from '../../common/fulfillment/fulfillment';
 
 export class IntegrationListQueryDto {
   @ApiPropertyOptional({ default: 1, minimum: 1 })
@@ -72,8 +79,11 @@ export class IntegrationProductSupplierDto {
   @ApiProperty()
   name!: string;
 
-  @ApiProperty({ enum: FulfillmentType })
-  fulfillmentType!: FulfillmentType;
+  @ApiProperty({
+    enum: SUPPLIER_FULFILLMENT_TYPES,
+    description: 'Modalidade do fornecedor externo. Fornecedores nunca são CANFY.',
+  })
+  fulfillmentType!: SupplierFulfillmentType;
 }
 
 export class IntegrationProductDto {
@@ -132,8 +142,11 @@ export class IntegrationSupplierDto {
   @ApiProperty()
   active!: boolean;
 
-  @ApiProperty({ enum: FulfillmentType })
-  fulfillmentType!: FulfillmentType;
+  @ApiProperty({
+    enum: SUPPLIER_FULFILLMENT_TYPES,
+    description: 'Modalidade do fornecedor externo. Fornecedores nunca são CANFY.',
+  })
+  fulfillmentType!: SupplierFulfillmentType;
 }
 
 export class IntegrationDoctorDto {
@@ -271,7 +284,14 @@ export class IntegrationSaleItemDto {
   @ApiProperty({ type: String })
   lineTotal!: string;
 
-  @ApiProperty({ enum: FulfillmentType, nullable: true })
+  @ApiProperty({
+    enum: FulfillmentType,
+    nullable: true,
+    description:
+      'Modalidade operacional do item. NATIONAL/INTERNATIONAL: fornecedor externo. ' +
+      'CANFY: produto avulso operado pela conta principal, sem fornecedor (supplier = null). ' +
+      'Consumidores devem tolerar valores novos.',
+  })
   fulfillmentType!: FulfillmentType | null;
 
   @ApiProperty({ type: IntegrationSaleSupplierDto, nullable: true })
@@ -517,11 +537,18 @@ export class IntegrationCreateChargeItemDto {
   unitPrice?: number;
 
   @ApiPropertyOptional({
-    description: 'Fornecedor do item avulso. Para productId, o catálogo é a fonte de verdade.',
+    description:
+      'Fornecedor do item avulso NATIONAL/INTERNATIONAL. Para productId, o catálogo é a fonte de verdade. ' +
+      'Deve estar ausente quando fulfillmentType = CANFY.',
   })
   @IsUUID('4')
   @IsOptional()
   supplierSubaccountId?: string;
+
+  @ApiPropertyOptional({ enum: FulfillmentTypeDto, description: ITEM_FULFILLMENT_DESCRIPTION })
+  @IsEnum(FulfillmentTypeDto)
+  @IsOptional()
+  fulfillmentType?: FulfillmentTypeDto;
 }
 
 export class IntegrationCreateChargeDto {
@@ -595,6 +622,13 @@ export class IntegrationCreateChargeDto {
   @Min(0)
   @IsOptional()
   internationalShippingAmount?: number;
+
+  @ApiPropertyOptional({ example: 30, description: CANFY_SHIPPING_DESCRIPTION })
+  @Type(() => Number)
+  @IsNumber({ allowNaN: false, allowInfinity: false, maxDecimalPlaces: 2 })
+  @Min(0)
+  @IsOptional()
+  canfyShippingAmount?: number;
 
   @ApiPropertyOptional({ description: 'Médico elegível retornado pela API read-only.' })
   @IsUUID('4')
