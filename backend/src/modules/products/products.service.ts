@@ -2,6 +2,7 @@ import { BadRequestException, Injectable, NotFoundException } from '@nestjs/comm
 import {
   FulfillmentType,
   Prisma,
+  Product,
   ProductClassificationSource,
   ProductPriceCurrency,
   ProductSpectrum,
@@ -25,6 +26,7 @@ import {
 } from './products.dto';
 import { detectPhytocannabinoids, detectedPresentIds } from './classification/phytocannabinoid-detector';
 import { planPhytocannabinoidLinks } from './classification/phytocannabinoid-links';
+import { lockProductRow } from './classification/product-lock';
 import { classifySpectrum } from './classification/spectrum-classifier';
 
 const MAX_PRODUCT_PHYTOCANNABINOIDS = 30;
@@ -275,7 +277,12 @@ export class ProductsService {
       this.prisma.product.findMany({
         where,
         ...(priceSort ? {} : { skip, take: limit }),
-        orderBy: (priceSort ? { name: 'asc' } : { [query.sortBy || 'name']: direction }) as Prisma.ProductOrderByWithRelationInput,
+        // `id` desempata valores iguais: sem ele o PostgreSQL não garante a mesma ordem entre duas
+        // consultas, e um produto poderia repetir ou faltar entre páginas.
+        orderBy: [
+          (priceSort ? { name: 'asc' } : { [query.sortBy || 'name']: direction }) as Prisma.ProductOrderByWithRelationInput,
+          { id: 'asc' },
+        ],
         include: { supplier: { select: this.supplierSelect() }, phytocannabinoids: PHYTOCANNABINOID_INCLUDE },
       }),
       this.prisma.product.count({ where }),
@@ -575,8 +582,13 @@ export class ProductsService {
     };
   }
 
-  private async requireEligibleSupplier(id: string) {
-    const supplier = await this.prisma.subaccount.findFirst({
+  /**
+   * `client` é a transação em curso quando a chamada acontece com a linha do produto bloqueada:
+   * consultar por outra conexão ali esgotaria o pool sob edições simultâneas (cada transação à
+   * espera do bloqueio segura uma conexão, e quem tem o bloqueio ficaria sem nenhuma).
+   */
+  private async requireEligibleSupplier(id: string, client: Prisma.TransactionClient = this.prisma) {
+    const supplier = await client.subaccount.findFirst({
       where: { id },
       select: this.supplierSelect(),
     });
@@ -598,9 +610,13 @@ export class ProductsService {
     return supplier;
   }
 
-  private async assertSkuAvailable(sku: string | null | undefined, exceptId?: string) {
+  private async assertSkuAvailable(
+    sku: string | null | undefined,
+    exceptId?: string,
+    client: Prisma.TransactionClient = this.prisma,
+  ) {
     if (!sku) return;
-    const existing = await this.prisma.product.findFirst({
+    const existing = await client.product.findFirst({
       where: {
         sku,
         ...(exceptId ? { id: { not: exceptId } } : {}),
@@ -660,26 +676,46 @@ export class ProductsService {
     }
   }
 
+  /**
+   * Salvamento de um produto. Tudo acontece em uma transação que começa bloqueando a linha do produto
+   * e só então a lê: o cadastro atual, a origem do espectro, as associações e as supressões usados
+   * para decidir são os confirmados no banco naquele momento, nunca uma leitura anterior. Edições
+   * simultâneas do mesmo produto (ou o preenchimento em lote) esperam a sua vez.
+   */
   async update(id: string, dto: UpdateProductDto) {
-    const current = await this.prisma.product.findUnique({ where: { id } });
-    if (!current) throw new NotFoundException('Produto não encontrado');
+    try {
+      await this.prisma.$transaction(async tx => {
+        const exists = await lockProductRow(tx, id);
+        const current = exists ? await tx.product.findUnique({ where: { id } }) : null;
+        if (!current) throw new NotFoundException('Produto não encontrado');
+        await this.updateLocked(tx, current, dto);
+      });
+    } catch (error) {
+      if (this.isUniqueConstraintError(error)) {
+        throw new BadRequestException('Já existe um produto utilizando este SKU.');
+      }
+      throw error;
+    }
+    return this.findOne(id);
+  }
+
+  private async updateLocked(tx: Prisma.TransactionClient, current: Product, dto: UpdateProductDto) {
+    const id = current.id;
 
     // PATCH de metadados isolados (fitocanabinoides e/ou espectro): não revalida fornecedor
     // legado nem regrava dados financeiros.
     const metadataKeys = ['phytocannabinoids', 'spectrum', 'spectrumSource'];
     const sentKeys = Object.keys(dto).filter(key => (dto as Record<string, unknown>)[key] !== undefined);
     if (sentKeys.length > 0 && sentKeys.every(key => metadataKeys.includes(key))) {
-      await this.prisma.$transaction(async tx => {
-        const explicitIds = dto.phytocannabinoids !== undefined
-          ? await this.resolvePhytocannabinoids(tx, dto.phytocannabinoids)
-          : undefined;
-        await tx.product.update({
-          where: { id },
-          data: { updatedAt: new Date(), ...this.spectrumData(dto, current, current.spectrumSource) },
-        });
-        await this.syncClassifiedPhytocannabinoids(tx, id, current, explicitIds);
+      const explicitIds = dto.phytocannabinoids !== undefined
+        ? await this.resolvePhytocannabinoids(tx, dto.phytocannabinoids)
+        : undefined;
+      await tx.product.update({
+        where: { id },
+        data: { updatedAt: new Date(), ...this.spectrumData(dto, current, current.spectrumSource) },
       });
-      return this.findOne(id);
+      await this.syncClassifiedPhytocannabinoids(tx, id, current, explicitIds);
+      return;
     }
 
     const supplierSubaccountId = dto.supplierSubaccountId ?? current.supplierSubaccountId;
@@ -692,10 +728,10 @@ export class ProductsService {
     }
 
     const sku = dto.sku === undefined ? current.sku : dto.sku?.trim() || null;
-    const [supplier] = await Promise.all([
-      this.requireEligibleSupplier(supplierSubaccountId),
-      this.assertSkuAvailable(sku, id),
-    ]);
+    // Na mesma transação (e conexão) que detém o bloqueio da linha; em sequência, pois uma
+    // transação executa uma consulta por vez.
+    const supplier = await this.requireEligibleSupplier(supplierSubaccountId, tx);
+    await this.assertSkuAvailable(sku, id, tx);
     const priceCurrency = this.currencyForFulfillment(supplier.fulfillmentType!);
     if (current.priceCurrency !== priceCurrency && dto.defaultPrice === undefined) {
       throw new BadRequestException(
@@ -711,55 +747,45 @@ export class ProductsService {
       sku,
     };
 
-    try {
-      const updateData = {
-          ...(dto.name !== undefined ? { name: dto.name.trim() } : {}),
-          ...(dto.sku !== undefined ? { sku } : {}),
-          ...(dto.description !== undefined
-            ? { description: dto.description?.trim() || null }
-            : {}),
-          productType,
-          supplierSubaccountId,
-          ...(dto.brand !== undefined ? { brand: dto.brand?.trim() || null } : {}),
-          ...(dto.imageUrl !== undefined ? { imageUrl: dto.imageUrl || null } : {}),
-          ...(dto.coaUrl !== undefined ? { coaUrl: dto.coaUrl || null } : {}),
-          ...(dto.coaBatch !== undefined ? { coaBatch: dto.coaBatch?.trim() || null } : {}),
-          ...(dto.coaAnalyzedAt !== undefined ? { coaAnalyzedAt: dto.coaAnalyzedAt ? new Date(dto.coaAnalyzedAt) : null } : {}),
-          ...(dto.coaValidUntil !== undefined ? { coaValidUntil: dto.coaValidUntil ? new Date(dto.coaValidUntil) : null } : {}),
-          priceCurrency,
-          ...(dto.defaultPrice !== undefined
-            ? { defaultPrice: new Prisma.Decimal(dto.defaultPrice) }
-            : {}),
-          ...(dto.weightKg !== undefined
-            ? { weightKg: dto.weightKg == null ? null : new Prisma.Decimal(dto.weightKg) }
-            : {}),
-          ...(dto.heightCm !== undefined
-            ? { heightCm: dto.heightCm == null ? null : new Prisma.Decimal(dto.heightCm) }
-            : {}),
-          ...(dto.widthCm !== undefined
-            ? { widthCm: dto.widthCm == null ? null : new Prisma.Decimal(dto.widthCm) }
-            : {}),
-          ...(dto.lengthCm !== undefined
-            ? { lengthCm: dto.lengthCm == null ? null : new Prisma.Decimal(dto.lengthCm) }
-            : {}),
-          ...(dto.active !== undefined ? { active: dto.active } : {}),
-          ...this.spectrumData(dto, nextText, current.spectrumSource),
-      };
-      // A classificação acompanha o cadastro: recalculada a cada salvamento, na mesma transação.
-      await this.prisma.$transaction(async tx => {
-        const explicitIds = dto.phytocannabinoids !== undefined
-          ? await this.resolvePhytocannabinoids(tx, dto.phytocannabinoids)
-          : undefined;
-        await tx.product.update({ where: { id }, data: updateData });
-        await this.syncClassifiedPhytocannabinoids(tx, id, nextText, explicitIds);
-      });
-      return this.findOne(id);
-    } catch (error) {
-      if (this.isUniqueConstraintError(error)) {
-        throw new BadRequestException('Já existe um produto utilizando este SKU.');
-      }
-      throw error;
-    }
+    const updateData = {
+        ...(dto.name !== undefined ? { name: dto.name.trim() } : {}),
+        ...(dto.sku !== undefined ? { sku } : {}),
+        ...(dto.description !== undefined
+          ? { description: dto.description?.trim() || null }
+          : {}),
+        productType,
+        supplierSubaccountId,
+        ...(dto.brand !== undefined ? { brand: dto.brand?.trim() || null } : {}),
+        ...(dto.imageUrl !== undefined ? { imageUrl: dto.imageUrl || null } : {}),
+        ...(dto.coaUrl !== undefined ? { coaUrl: dto.coaUrl || null } : {}),
+        ...(dto.coaBatch !== undefined ? { coaBatch: dto.coaBatch?.trim() || null } : {}),
+        ...(dto.coaAnalyzedAt !== undefined ? { coaAnalyzedAt: dto.coaAnalyzedAt ? new Date(dto.coaAnalyzedAt) : null } : {}),
+        ...(dto.coaValidUntil !== undefined ? { coaValidUntil: dto.coaValidUntil ? new Date(dto.coaValidUntil) : null } : {}),
+        priceCurrency,
+        ...(dto.defaultPrice !== undefined
+          ? { defaultPrice: new Prisma.Decimal(dto.defaultPrice) }
+          : {}),
+        ...(dto.weightKg !== undefined
+          ? { weightKg: dto.weightKg == null ? null : new Prisma.Decimal(dto.weightKg) }
+          : {}),
+        ...(dto.heightCm !== undefined
+          ? { heightCm: dto.heightCm == null ? null : new Prisma.Decimal(dto.heightCm) }
+          : {}),
+        ...(dto.widthCm !== undefined
+          ? { widthCm: dto.widthCm == null ? null : new Prisma.Decimal(dto.widthCm) }
+          : {}),
+        ...(dto.lengthCm !== undefined
+          ? { lengthCm: dto.lengthCm == null ? null : new Prisma.Decimal(dto.lengthCm) }
+          : {}),
+        ...(dto.active !== undefined ? { active: dto.active } : {}),
+        ...this.spectrumData(dto, nextText, current.spectrumSource),
+    };
+    // A classificação acompanha o cadastro: recalculada a cada salvamento, na mesma transação.
+    const explicitIds = dto.phytocannabinoids !== undefined
+      ? await this.resolvePhytocannabinoids(tx, dto.phytocannabinoids)
+      : undefined;
+    await tx.product.update({ where: { id }, data: updateData });
+    await this.syncClassifiedPhytocannabinoids(tx, id, nextText, explicitIds);
   }
 
   async toggleActive(id: string) {

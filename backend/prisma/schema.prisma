@@ -292,6 +292,7 @@ model Product {
   chargeItems ChargeItem[]
   phytocannabinoids ProductPhytocannabinoid[]
   phytocannabinoidSuppressions ProductPhytocannabinoidSuppression[]
+  classificationChanges        ProductClassificationChange[]
 
   @@index([supplierSubaccountId])
   @@index([productType])
@@ -316,6 +317,7 @@ model Phytocannabinoid {
 
   products ProductPhytocannabinoid[]
   suppressions ProductPhytocannabinoidSuppression[]
+  classificationChanges ProductClassificationChange[]
 
   @@map("phytocannabinoids")
 }
@@ -347,6 +349,51 @@ model ProductPhytocannabinoidSuppression {
 
   @@id([productId, phytocannabinoidId])
   @@map("product_phytocannabinoid_suppressions")
+}
+
+/// O que uma alteração do preenchimento em lote fez a um produto.
+enum ProductClassificationChangeKind {
+  SPECTRUM
+  LINK_ADDED
+  LINK_REMOVED
+}
+
+/// Uma execução gravada do preenchimento em lote (`classify-products db --apply`).
+/// Existe para auditoria e para desfazer somente o que aquela execução alterou.
+model ProductClassificationRun {
+  id         String    @id @default(uuid())
+  startedAt  DateTime  @default(now()) @map("started_at") @db.Timestamptz(6)
+  finishedAt DateTime? @map("finished_at") @db.Timestamptz(6)
+  /// Preenchido quando a reversão da execução foi aplicada.
+  revertedAt DateTime? @map("reverted_at") @db.Timestamptz(6)
+
+  changes ProductClassificationChange[]
+
+  @@map("product_classification_runs")
+}
+
+/// Diário do preenchimento em lote: uma linha por alteração gravada, na mesma transação da alteração.
+model ProductClassificationChange {
+  id                 Int                             @id @default(autoincrement())
+  runId              String                          @map("run_id")
+  productId          String                          @map("product_id")
+  kind               ProductClassificationChangeKind
+  phytocannabinoidId String?                         @map("phytocannabinoid_id")
+  previousSpectrum   ProductSpectrum?                @map("previous_spectrum")
+  newSpectrum        ProductSpectrum?                @map("new_spectrum")
+  /// `updated_at` do produto no momento da alteração (o lote não o modifica). Se o produto foi salvo
+  /// depois, o valor difere e a reversão preserva o estado atual.
+  productUpdatedAt   DateTime                        @map("product_updated_at") @db.Timestamptz(6)
+  createdAt          DateTime                        @default(now()) @map("created_at") @db.Timestamptz(6)
+  revertedAt         DateTime?                       @map("reverted_at") @db.Timestamptz(6)
+
+  run              ProductClassificationRun @relation(fields: [runId], references: [id], onDelete: Cascade)
+  product          Product                  @relation(fields: [productId], references: [id], onDelete: Cascade)
+  phytocannabinoid Phytocannabinoid?        @relation(fields: [phytocannabinoidId], references: [id], onDelete: Cascade)
+
+  @@index([runId])
+  @@index([productId])
+  @@map("product_classification_changes")
 }
 
 // =====================================================================

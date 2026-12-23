@@ -77,6 +77,8 @@ describe('ProductsService', () => {
         deleteMany: jest.fn(),
         createMany: jest.fn(),
       },
+      // Bloqueio da linha do produto (SELECT ... FOR UPDATE) no início de cada salvamento.
+      $queryRaw: jest.fn().mockResolvedValue([{ id: 'product-1' }]),
       $transaction: jest.fn((fn: (tx: any) => Promise<any>) => fn(prisma)),
     };
     service = new ProductsService(
@@ -460,6 +462,25 @@ describe('ProductsService', () => {
       data: [{ productId: product().id, phytocannabinoidId: thc, source: 'MANUAL' }],
       skipDuplicates: true,
     });
+  });
+
+  it('o salvamento bloqueia a linha do produto antes de ler o cadastro, e lê dentro da transação', async () => {
+    prisma.product.findUnique.mockResolvedValue(product());
+    await service.update('product-1', { phytocannabinoids: [] });
+    expect(prisma.$transaction).toHaveBeenCalledTimes(1);
+    const lockOrder = prisma.$queryRaw.mock.invocationCallOrder[0];
+    expect(String(prisma.$queryRaw.mock.calls[0][0].join('?'))).toMatch(/FROM "products" WHERE "id" = \? FOR UPDATE/);
+    expect(prisma.$queryRaw.mock.calls[0][1]).toBe('product-1');
+    expect(prisma.$transaction.mock.invocationCallOrder[0]).toBeLessThan(lockOrder);
+    expect(lockOrder).toBeLessThan(prisma.product.findUnique.mock.invocationCallOrder[0]);
+    expect(lockOrder).toBeLessThan(prisma.product.update.mock.invocationCallOrder[0]);
+  });
+
+  it('produto excluído por outra operação antes do bloqueio: 404 sem gravar', async () => {
+    prisma.$queryRaw.mockResolvedValue([]);
+    await expect(service.update('product-1', { name: 'Novo nome' })).rejects.toThrow('Produto não encontrado');
+    expect(prisma.product.findUnique).not.toHaveBeenCalled();
+    expect(prisma.product.update).not.toHaveBeenCalled();
   });
 
   describe('classificação automática de espectro e fitocanabinoides', () => {

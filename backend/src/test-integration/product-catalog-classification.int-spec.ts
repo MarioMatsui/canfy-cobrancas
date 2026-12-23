@@ -1,5 +1,5 @@
 import { FulfillmentType, Prisma, ProductClassificationSource, SubaccountType } from '@prisma/client';
-import { runDb, runRevertAuto } from '../cli/classify-products';
+import { listRuns, runDb, runRevertRun } from '../cli/classify-products';
 import { ExchangeRateService } from '../common/exchange-rate/exchange-rate.service';
 import { PrismaService } from '../common/prisma/prisma.service';
 import { IntegrationCatalogController } from '../modules/integrations/integration-catalog.controller';
@@ -329,6 +329,69 @@ describe('contrato do catálogo de integração', () => {
     }
   });
 
+  it('compatibilidade: todos os campos que a API de produção devolve hoje continuam presentes; só há acréscimos', async () => {
+    // Nomes de campos observados na resposta real de produção (auditoria somente leitura, antes deste recurso).
+    const production = {
+      envelope: ['data', 'facets', 'pagination', 'summary'],
+      product: ['active', 'appliedRate', 'brand', 'coaAnalyzedAt', 'coaBatch', 'coaUrl', 'coaValidUntil', 'createdAt',
+        'defaultPrice', 'description', 'eligibilityIssues', 'eligible', 'exchangeRate', 'exchangeRateMarkup',
+        'exchangeRateQuotedAt', 'id', 'imageUrl', 'marketRate', 'name', 'phytocannabinoids', 'priceBrl', 'priceCurrency',
+        'productType', 'sku', 'supplier', 'updatedAt'],
+      phytocannabinoid: ['fullName', 'id', 'name'],
+      supplier: ['fulfillmentType', 'id', 'name'],
+      pagination: ['limit', 'page', 'total', 'totalPages'],
+      summary: ['available', 'inactive', 'international', 'national', 'pending', 'recent', 'suppliers', 'total', 'withoutCoa', 'withoutImage'],
+      facets: ['brands', 'suppliers'],
+    };
+    const response = await controller.list(catalogQuery({ limit: 200 }) as any);
+    const keys = (value: object) => Object.keys(value).sort();
+    expect(keys(response)).toEqual(production.envelope);
+    expect(keys(response.pagination)).toEqual(production.pagination);
+    expect(keys(response.summary)).toEqual(production.summary);
+    expect(keys(response.facets)).toEqual([...production.facets, 'phytocannabinoids', 'spectra'].sort());
+    for (const product of response.data) {
+      expect(keys(product)).toEqual([...production.product, 'spectrum'].sort());
+      expect(keys(product.supplier!)).toEqual(production.supplier);
+      for (const item of product.phytocannabinoids) expect(keys(item)).toEqual(production.phytocannabinoid);
+    }
+    const detail = await controller.detail(response.data[0].id);
+    expect(keys(detail)).toEqual([...production.product, 'spectrum'].sort());
+  });
+
+  it('sem os parâmetros novos a listagem é a mesma de antes: ordem por nome e paginação íntegra', async () => {
+    const { names, total } = await listAll({});
+    expect(total).toBe(expected.length);
+    const byName = await prisma.product.findMany({ orderBy: [{ name: 'asc' }, { id: 'asc' }], select: { name: true } });
+    expect(names).toEqual(byName.map((row) => row.name));
+  });
+
+  it('valores de ordenação repetidos não fazem produto repetir nem faltar entre páginas', async () => {
+    const stamp = new Date('2026-01-01T00:00:00.000Z');
+    const twins = await Promise.all(Array.from({ length: 9 }, () => prisma.product.create({
+      data: {
+        name: 'Gêmeo de ordenação', productType: 'OIL', defaultPrice: new Prisma.Decimal('10.00'), priceCurrency: 'USD',
+        supplierSubaccountId: international.id, createdAt: stamp, updatedAt: stamp,
+      },
+    })));
+    try {
+      const ids = twins.map((row) => row.id).sort();
+      for (const sortBy of ['name', 'createdAt', 'updatedAt', 'price'] as const) {
+        for (const sortDirection of ['asc', 'desc'] as const) {
+          const seen: string[] = [];
+          for (let page = 1; page <= 5; page++) {
+            const result = await service.findAll(catalogQuery({ search: 'Gêmeo de ordenação', sortBy, sortDirection, page, limit: 2 }));
+            expect(result.total).toBe(9);
+            seen.push(...result.data.map((product) => product.id));
+          }
+          // Todos uma única vez e, entre iguais, sempre na mesma ordem (por id).
+          expect(seen).toEqual(ids);
+        }
+      }
+    } finally {
+      await prisma.product.deleteMany({ where: { id: { in: twins.map((row) => row.id) } } });
+    }
+  });
+
   it('os indicadores gerais não mudam com os filtros', async () => {
     const plain = await controller.list(catalogQuery({}) as any);
     const filtered = await controller.list(catalogQuery({
@@ -465,8 +528,10 @@ describe('preenchimento dos produtos legados (classify-products db)', () => {
 
   it('dry-run relata as alterações e não grava nada', async () => {
     const before = await snapshot();
-    const { report, applied } = await runDb(prisma, { apply: false, batch: 7 });
-    expect(applied).toEqual({ spectrumUpdated: 0, linksCreated: 0, linksRemoved: 0, productsTouched: 0 });
+    const { report, applied, runId } = await runDb(prisma, { apply: false, batch: 7 });
+    expect(runId).toBeNull();
+    expect(applied).toEqual({ spectrumUpdated: 0, linksCreated: 0, linksRemoved: 0, productsTouched: 0, productsGone: 0 });
+    expect(await prisma.productClassificationRun.count()).toBe(0);
     expect(await snapshot()).toEqual(before);
 
     const byName = (fragment: string) => report.products.find((item) => item.name.includes(fragment))!;
@@ -501,7 +566,18 @@ describe('preenchimento dos produtos legados (classify-products db)', () => {
   it('--apply grava só o que é automático, é idempotente e não toca no cadastro comercial', async () => {
     const before = await snapshot();
     const first = await runDb(prisma, { apply: true, batch: 7 });
-    expect(first.applied).toEqual({ spectrumUpdated: 2, linksCreated: 2, linksRemoved: 0, productsTouched: 2 });
+    expect(first.applied).toEqual({ spectrumUpdated: 2, linksCreated: 2, linksRemoved: 0, productsTouched: 2, productsGone: 0 });
+    // Cada alteração gravada está no diário da execução.
+    expect(first.runId).toEqual(expect.any(String));
+    const journal = await prisma.productClassificationChange.findMany({
+      where: { runId: first.runId! }, orderBy: { id: 'asc' },
+      select: { kind: true, previousSpectrum: true, newSpectrum: true, phytocannabinoidId: true, product: { select: { name: true } } },
+    });
+    expect(journal.map((entry) => [entry.product.name.split(' ').slice(0, 3).join(' '), entry.kind, entry.newSpectrum ?? entry.phytocannabinoidId]).sort())
+      .toEqual([
+        ['Legado Alma Lab', 'LINK_ADDED', PHYTO.CBD], ['Legado Alma Lab', 'LINK_ADDED', PHYTO.CBN],
+        ['Legado Alma Lab', 'SPECTRUM', 'BROAD_SPECTRUM'], ['Legado Canna River', 'SPECTRUM', 'BROAD_SPECTRUM'],
+      ].sort());
 
     const after = await snapshot();
     const row = (list: typeof after, fragment: string) => list.find((item) => item.name.includes(fragment))!;
@@ -526,34 +602,168 @@ describe('preenchimento dos produtos legados (classify-products db)', () => {
     expect(commercial(after)).toEqual(commercial(before));
 
     const second = await runDb(prisma, { apply: true, batch: 3 });
-    expect(second.applied).toEqual({ spectrumUpdated: 0, linksCreated: 0, linksRemoved: 0, productsTouched: 0 });
+    expect(second.applied).toEqual({ spectrumUpdated: 0, linksCreated: 0, linksRemoved: 0, productsTouched: 0, productsGone: 0 });
+    expect(second.runId).toBeNull();
+    expect(await prisma.productClassificationRun.count()).toBe(1);
     expect(await snapshot()).toEqual(after);
     expect(second.report.summary.spectrum.wouldChange).toBe(0);
     expect(second.report.summary.phytocannabinoids.linksToAdd).toBe(0);
   });
 
-  it('revert-auto desfaz o que a automação gravou e preserva o que é manual', async () => {
-    const preview = await runRevertAuto(prisma, { apply: false });
-    expect(preview.applied).toBe(false);
-    expect(preview.autoLinksToRemove).toBeGreaterThan(0);
-    const untouched = await snapshot();
-    expect(untouched.find((item) => item.name.includes('Legado Alma Lab'))!.spectrum).toBe('BROAD_SPECTRUM');
+});
 
-    await runRevertAuto(prisma, { apply: true });
-    const after = await snapshot();
-    expect(after.find((item) => item.name.includes('Legado Alma Lab'))).toMatchObject({ spectrum: null, phytocannabinoids: [] });
-    expect(after.find((item) => item.name.includes('Legado CBD Oil THC Free'))!.phytocannabinoids).toHaveLength(2);
-    expect(after.find((item) => item.name.includes('Legado Full Spectrum Oil 500mg CBG'))).toMatchObject({
-      spectrum: 'ISOLATE', spectrumSource: 'MANUAL',
+describe('reversão de uma execução do preenchimento (revert-run)', () => {
+  const base = { productType: 'OIL' as const, defaultPrice: new Prisma.Decimal('10.00'), priceCurrency: 'USD' as const };
+  const ids: Record<string, string> = {};
+  let runId: string;
+  let createdAfterRun: string;
+
+  const state = async (id: string) => {
+    const product = await prisma.product.findUnique({
+      where: { id },
+      select: {
+        name: true, spectrum: true, spectrumSource: true, updatedAt: true,
+        phytocannabinoids: { select: { source: true, phytocannabinoid: { select: { name: true } } } },
+      },
     });
-    expect(await prisma.productPhytocannabinoid.count({ where: { source: 'AUTO' } })).toBe(0);
+    return product && {
+      spectrum: product.spectrum, spectrumSource: product.spectrumSource,
+      links: product.phytocannabinoids.map((link) => `${link.phytocannabinoid.name}:${link.source}`).sort(),
+    };
+  };
 
-    // E o preenchimento pode ser refeito a qualquer momento.
-    const again = await runDb(prisma, { apply: true });
-    expect(again.applied.linksCreated).toBeGreaterThan(0);
-    // O relatório de uma execução descreve o estado ANTES dela; a conferência é uma nova simulação.
-    const check = await runDb(prisma, { apply: false });
-    expect(check.report.summary.spectrum.wouldChange).toBe(0);
-    expect(check.report.summary.phytocannabinoids.linksToAdd).toBe(0);
+  beforeAll(async () => {
+    await prisma.productClassificationRun.deleteMany();
+    const legacy = async (key: string, name: string, extra: Prisma.ProductUncheckedCreateInput | object = {}) => {
+      ids[key] = (await prisma.product.create({
+        data: { ...base, supplierSubaccountId: international.id, name, ...extra },
+      })).id;
+    };
+    await legacy('intocado', 'Reversão A Full Spectrum 100mg CBD');
+    await legacy('salvoDepois', 'Reversão B Full Spectrum 100mg CBD');
+    await legacy('corrigidoDepois', 'Reversão C Full Spectrum 100mg CBD');
+    await legacy('outraExecucao', 'Reversão D Full Spectrum 100mg CBD');
+    await legacy('excluido', 'Reversão E Full Spectrum 100mg CBD');
+    await legacy('comManual', 'Reversão F Full Spectrum 100mg CBD + 5mg CBN', {
+      phytocannabinoids: { create: [{ phytocannabinoidId: PHYTO.CBD }] },
+    });
+    await legacy('promovido', 'Reversão G Full Spectrum 100mg CBD');
+
+    const run = await runDb(prisma, { apply: true });
+    runId = run.runId!;
+    expect(run.applied).toEqual({ spectrumUpdated: 7, linksCreated: 7, linksRemoved: 0, productsTouched: 7, productsGone: 0 });
+
+    // Operações legítimas posteriores à execução:
+    await service.update(ids.salvoDepois, { name: 'Reversão B Broad Spectrum 100mg CBN' });
+    await service.update(ids.corrigidoDepois, { spectrum: 'ISOLATE' as any });
+    await service.remove(ids.excluido);
+    createdAfterRun = (await service.create({
+      name: 'Reversão H Full Spectrum 100mg CBG (cadastrado depois)', productType: 'OIL' as any, defaultPrice: 10,
+      supplierSubaccountId: international.id,
+    })).id as string;
+    // Uma associação criada pela execução e assumida por um administrador (passa a MANUAL), sem novo salvamento.
+    await prisma.productPhytocannabinoid.updateMany({ where: { productId: ids.promovido }, data: { source: 'MANUAL' } });
+  });
+  afterAll(async () => {
+    await prisma.product.deleteMany({ where: { id: { in: [...Object.values(ids), createdAfterRun].filter(Boolean) } } });
+    await prisma.productClassificationRun.deleteMany();
+  });
+
+  it('a simulação relata o que seria desfeito e o que seria preservado, sem gravar', async () => {
+    const before = await Promise.all(Object.values(ids).map(state));
+    const preview = await runRevertRun(prisma, { runId, apply: false });
+    expect(preview).toMatchObject({
+      applied: false,
+      reverted: { spectrum: 4, linksAdded: 3, linksRemoved: 0, products: 4 },
+      kept: { productSavedAfterRun: 4, stateChangedAfterRun: 1, alreadyReverted: 0 },
+    });
+    expect(preview.keptProducts.map((item) => [item.name.slice(0, 10), item.reason]).sort()).toEqual([
+      ['Reversão B', 'PRODUCT_SAVED_AFTER_RUN'], ['Reversão C', 'PRODUCT_SAVED_AFTER_RUN'], ['Reversão G', 'STATE_CHANGED_AFTER_RUN'],
+    ]);
+    expect(await Promise.all(Object.values(ids).map(state))).toEqual(before);
+    expect(await prisma.productClassificationChange.count({ where: { runId, revertedAt: { not: null } } })).toBe(0);
+  });
+
+  it('desfaz somente o que a execução gravou e que continua vigente', async () => {
+    const others = await prisma.product.findMany({
+      where: { id: { notIn: Object.values(ids) } }, orderBy: { id: 'asc' },
+      select: { id: true, spectrum: true, spectrumSource: true, updatedAt: true, phytocannabinoids: { select: { phytocannabinoidId: true, source: true }, orderBy: { phytocannabinoidId: 'asc' } } },
+    });
+    const result = await runRevertRun(prisma, { runId, apply: true });
+    expect(result).toMatchObject({
+      applied: true,
+      reverted: { spectrum: 4, linksAdded: 3, linksRemoved: 0, products: 4 },
+      kept: { productSavedAfterRun: 4, stateChangedAfterRun: 1 },
+    });
+
+    // Sem operação posterior: volta exatamente ao estado anterior à execução.
+    expect(await state(ids.intocado)).toEqual({ spectrum: null, spectrumSource: 'AUTO', links: [] });
+    expect(await state(ids.outraExecucao)).toEqual({ spectrum: null, spectrumSource: 'AUTO', links: [] });
+    // A associação manual anterior à execução fica; só a criada pela execução sai.
+    expect(await state(ids.comManual)).toEqual({ spectrum: null, spectrumSource: 'AUTO', links: ['CBD:MANUAL'] });
+    // Salvo pelo painel depois: a classificação daquele salvamento é preservada por inteiro.
+    expect(await state(ids.salvoDepois)).toEqual({ spectrum: 'BROAD_SPECTRUM', spectrumSource: 'AUTO', links: ['CBN:AUTO'] });
+    // Correção manual depois: preservada.
+    expect(await state(ids.corrigidoDepois)).toEqual({ spectrum: 'ISOLATE', spectrumSource: 'MANUAL', links: ['CBD:AUTO'] });
+    // Associação assumida como manual: fica; o espectro (ainda o da execução) é desfeito.
+    expect(await state(ids.promovido)).toEqual({ spectrum: null, spectrumSource: 'AUTO', links: ['CBD:MANUAL'] });
+    // Excluído depois: nada a fazer, sem erro.
+    expect(await state(ids.excluido)).toBeNull();
+    // Cadastrado depois da execução: intocado (o antigo revert-auto apagaria esta classificação).
+    expect(await state(createdAfterRun)).toEqual({ spectrum: 'FULL_SPECTRUM', spectrumSource: 'AUTO', links: ['CBG:AUTO'] });
+    // Nenhum outro produto do catálogo foi alterado.
+    expect(await prisma.product.findMany({
+      where: { id: { notIn: Object.values(ids) } }, orderBy: { id: 'asc' },
+      select: { id: true, spectrum: true, spectrumSource: true, updatedAt: true, phytocannabinoids: { select: { phytocannabinoidId: true, source: true }, orderBy: { phytocannabinoidId: 'asc' } } },
+    })).toEqual(others);
+  });
+
+  it('reexecutar a reversão não altera nada, e a execução aparece como revertida', async () => {
+    const before = await Promise.all(Object.values(ids).map(state));
+    const again = await runRevertRun(prisma, { runId, apply: true });
+    expect(again.reverted).toEqual({ spectrum: 0, linksAdded: 0, linksRemoved: 0, products: 0 });
+    expect(again.kept).toEqual({ productSavedAfterRun: 4, stateChangedAfterRun: 1, alreadyReverted: 7 });
+    expect(await Promise.all(Object.values(ids).map(state))).toEqual(before);
+
+    const [listed] = await listRuns(prisma);
+    expect(listed).toMatchObject({ id: runId, changes: { SPECTRUM: 6, LINK_ADDED: 6 }, notReverted: 5 });
+    expect(listed.finishedAt).toBeInstanceOf(Date);
+    expect(listed.revertedAt).toBeInstanceOf(Date);
+    await expect(runRevertRun(prisma, { runId: '00000000-0000-4000-8000-00000000dead', apply: true }))
+      .rejects.toThrow('não encontrada');
+  });
+
+  it('duas execuções: cada reversão desfaz só a sua, inclusive associações que a segunda removeu', async () => {
+    // Execução 2 reclassifica o produto (como após uma correção direta no cadastro, sem salvamento pelo painel).
+    const id = ids.outraExecucao;
+    const first = await runDb(prisma, { apply: true });
+    expect(await state(id)).toEqual({ spectrum: 'FULL_SPECTRUM', spectrumSource: 'AUTO', links: ['CBD:AUTO'] });
+    await prisma.$executeRaw`UPDATE "products" SET "name" = 'Reversão D Broad Spectrum 100mg CBN' WHERE "id" = ${id}`;
+    const second = await runDb(prisma, { apply: true });
+    expect(second.applied).toMatchObject({ spectrumUpdated: 1, linksCreated: 1, linksRemoved: 1 });
+    expect(await state(id)).toEqual({ spectrum: 'BROAD_SPECTRUM', spectrumSource: 'AUTO', links: ['CBN:AUTO'] });
+
+    // Reverter a primeira não mexe no que a segunda gravou neste produto.
+    const revertFirst = await runRevertRun(prisma, { runId: first.runId!, apply: true });
+    expect(revertFirst.keptProducts).toContainEqual({ productId: id, name: 'Reversão D Broad Spectrum 100mg CBN', reason: 'STATE_CHANGED_AFTER_RUN' });
+    expect(await state(id)).toEqual({ spectrum: 'BROAD_SPECTRUM', spectrumSource: 'AUTO', links: ['CBN:AUTO'] });
+    expect(await state(ids.intocado)).toEqual({ spectrum: null, spectrumSource: 'AUTO', links: [] });
+
+    // Reverter a segunda devolve o produto ao estado em que a segunda o encontrou.
+    const revertSecond = await runRevertRun(prisma, { runId: second.runId!, apply: true });
+    expect(revertSecond.reverted).toEqual({ spectrum: 1, linksAdded: 1, linksRemoved: 1, products: 1 });
+    expect(await state(id)).toEqual({ spectrum: 'FULL_SPECTRUM', spectrumSource: 'AUTO', links: ['CBD:AUTO'] });
+  });
+
+  it('o lote e a reversão nunca alteram updated_at, nome, descrição, SKU ou preço', async () => {
+    const commercial = async () => (await prisma.product.findMany({
+      orderBy: { id: 'asc' }, select: { id: true, name: true, description: true, sku: true, defaultPrice: true, updatedAt: true, active: true },
+    })).map((row) => ({ ...row, defaultPrice: row.defaultPrice.toString(), updatedAt: row.updatedAt.toISOString() }));
+    const before = await commercial();
+    const run = await runDb(prisma, { apply: true });
+    expect(run.applied.productsTouched).toBeGreaterThan(0);
+    expect(await commercial()).toEqual(before);
+    await runRevertRun(prisma, { runId: run.runId!, apply: true });
+    expect(await commercial()).toEqual(before);
   });
 });
