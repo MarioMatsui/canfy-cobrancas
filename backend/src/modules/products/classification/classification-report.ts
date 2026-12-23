@@ -54,8 +54,19 @@ export interface ProductReport {
   };
 }
 
+export interface CoverageCount {
+  /** Produtos com o dado estruturado hoje. */
+  before: number;
+  /** Produtos com o dado estruturado depois de aplicar o que o relatório propõe. */
+  after: number;
+  beforePercent: number;
+  afterPercent: number;
+}
+
 export interface CatalogReportSummary {
   products: number;
+  /** Cobertura dos dados estruturados: produtos com ao menos um fitocanabinoide / com espectro. */
+  coverage: { phytocannabinoids: CoverageCount; spectrum: CoverageCount };
   phytocannabinoids: {
     productsWithStructured: number;
     productsWithoutStructured: number;
@@ -95,6 +106,10 @@ export function buildCatalogReport(products: ReportProduct[], catalog: Phytocann
   const label = (id: string) => nameOf.get(id) ?? id;
   const summary: CatalogReportSummary = {
     products: products.length,
+    coverage: {
+      phytocannabinoids: { before: 0, after: 0, beforePercent: 0, afterPercent: 0 },
+      spectrum: { before: 0, after: 0, beforePercent: 0, afterPercent: 0 },
+    },
     phytocannabinoids: {
       productsWithStructured: 0, productsWithoutStructured: 0,
       productsWithExplicitInName: 0, productsWithExplicitInDescription: 0,
@@ -135,6 +150,8 @@ export function buildCatalogReport(products: ReportProduct[], catalog: Phytocann
     const manualDiffers = currentSource === 'MANUAL' && currentSpectrum !== classification.spectrum &&
       classification.status !== 'UNKNOWN';
     if (wouldChange) summary.spectrum.wouldChange++;
+    if (currentSpectrum) summary.coverage.spectrum.before++;
+    if (currentSource === 'MANUAL' ? currentSpectrum : classification.spectrum) summary.coverage.spectrum.after++;
     if (manualDiffers) summary.spectrum.manualDiffers++;
 
     const findings = detectPhytocannabinoids(product, catalog);
@@ -171,6 +188,8 @@ export function buildCatalogReport(products: ReportProduct[], catalog: Phytocann
       if (!current.length) counts.productsWithoutStructuredThatWouldGainLinks++;
     }
     if (!current.length && !plan.create.length) counts.productsStillWithoutAny++;
+    if (current.length) summary.coverage.phytocannabinoids.before++;
+    if (current.length - plan.remove.length + plan.create.length > 0) summary.coverage.phytocannabinoids.after++;
     counts.linksToAdd += plan.create.length;
     counts.linksToRemove += plan.remove.length;
     if (conflicts.length) counts.productsWithConflicts++;
@@ -198,5 +217,10 @@ export function buildCatalogReport(products: ReportProduct[], catalog: Phytocann
       },
     };
   });
+  const percent = (count: number) => (products.length ? Math.round((count / products.length) * 1000) / 10 : 0);
+  for (const item of [summary.coverage.phytocannabinoids, summary.coverage.spectrum]) {
+    item.beforePercent = percent(item.before);
+    item.afterPercent = percent(item.after);
+  }
   return { summary, products: reports };
 }

@@ -228,4 +228,50 @@ describe('detectPhytocannabinoids', () => {
       expect(detectPhytocannabinoids({ name: 'CBD Oil' }, [])).toEqual([]);
     });
   });
+
+  // Padrões encontrados na auditoria do catálogo real (dezembro/2026).
+  describe('calibração com o catálogo real', () => {
+    const D8: PhytocannabinoidRef = {
+      id: '2bff15c7-71fc-4a90-877b-1fb44c4a6173', name: 'D8 THC', normalizedName: 'd8 thc', fullName: null,
+    };
+    const WITH_D8 = [...CATALOG, D8];
+
+    it('"D9" e "Delta 9" com concentração são o THC do catálogo', () => {
+      expect(present('Nui CBD Gummy 15 mg D9 + 15 mg CBD - 30 uni',
+        'Espectro: Full Spectrum Dose por gota / mg por porção: 15 mg D9 + 15 mg CBD por gummy')).toEqual(['CBD', 'THC']);
+      expect(present('Gummies', '5mg Delta 9 por gummy')).toEqual(['THC']);
+      expect(present('Gummies', '5mg Delta9 THC por gummy, com CBC e CBD')).toEqual(['THC']);
+    });
+
+    it('"D9" não é lido dentro de códigos nem de outros números', () => {
+      expect(statusOf('Vaporizador D90 Pro')).toEqual({});
+      expect(statusOf('Modelo 3D9 500mg')).toEqual({});
+      expect(statusOf('Kit AD9', 'Código D95 - 10 unidades')).toEqual({});
+    });
+
+    it('Delta-8 só é reportado quando o administrador cadastrou o composto, e nunca como THC', () => {
+      expect(statusOf('Canna River D8 Gummy 25mg - Blue razz - 30 Gummies', '25mg Delta8 por gummy')).toEqual({});
+      expect(statusOf('Canna River D8 Gummy 25mg - Blue razz - 30 Gummies', '25mg Delta8 por gummy', WITH_D8))
+        .toEqual({ 'D8 THC': 'PRESENT' });
+      expect(statusOf('Canna River D8 Tincture - 1000mg/15ml - Natural', 'Espectro: Full Spectrum', WITH_D8))
+        .toEqual({ 'D8 THC': 'PRESENT' });
+      expect(statusOf('Delta-8 THC Gummies 25mg', null, WITH_D8)).toEqual({ 'D8 THC': 'PRESENT' });
+      expect(statusOf('Gummies', 'Sem Delta-8 THC', WITH_D8)).toEqual({ 'D8 THC': 'ABSENT' });
+    });
+
+    it('sigla cadastrada com espaço é encontrada como palavra inteira', () => {
+      const custom: PhytocannabinoidRef = { id: 'x', name: 'CBD X', normalizedName: 'cbd x', fullName: null };
+      expect(present('Oil 100mg CBD-X', null, [custom])).toEqual(['CBD X']);
+      expect(statusOf('Oil 100mg CBD Xtra', null, [custom])).toEqual({});
+    });
+
+    it('limite de THC ("≤ 0,75 mg THC") continua inconclusivo, e menção em link não comprova', () => {
+      expect(statusOf('Bluebird Botanicals Classic CBD Oil Soft Gels - 30 Soft Gels',
+        'Espectro: Full Spectrum Dose por gota / mg por porção: 15 mg CBD + ≤ 0,75 mg THC por cápsula mole'))
+        .toEqual({ CBD: 'PRESENT', THC: 'INCONCLUSIVE' });
+      expect(statusOf('Canna River Broad Spectrum Ultra Classic - 20000mg/120ml - Natural',
+        'Espectro: Broad Spectrum Link do produto: https://www.cannariver.com/products/cbd-ultra-classic-tincture'))
+        .toEqual({ CBD: 'INCONCLUSIVE' });
+    });
+  });
 });

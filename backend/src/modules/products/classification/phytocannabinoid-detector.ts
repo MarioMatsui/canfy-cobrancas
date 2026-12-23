@@ -73,6 +73,8 @@ const KNOWN_ALIASES: Record<string, string[]> = {
     'tetrahidrocanabinol', 'tetra-hidrocanabinol', 'tetrahydrocannabinol',
     'delta-9-thc', 'delta 9 thc', 'delta-9 thc', 'delta9-thc', 'delta9 thc', 'd9-thc', 'd9 thc',
     'delta-9-tetrahidrocanabinol', 'delta-9-tetrahydrocannabinol',
+    // Delta-9 é o próprio THC: "15 mg D9 + 15 mg CBD" (forma usada no catálogo real).
+    'delta 9', 'd9',
   ],
   cbg: ['canabigerol', 'cannabigerol'],
   cbn: ['canabinol', 'cannabinol'],
@@ -84,6 +86,16 @@ const KNOWN_ALIASES: Record<string, string[]> = {
   cbga: ['acido canabigerolico', 'cannabigerolic acid'],
   cbca: ['acido canabicromenico', 'cannabichromenic acid'],
 };
+
+/**
+ * Isômeros que só existem no vocabulário quando o administrador os cadastra (ex.: "D8 THC").
+ * A chave é a sigla cadastrada sem espaços nem hífens; sem esse cadastro, "Delta-8" não é reportado
+ * (e nunca conta como o THC do catálogo).
+ */
+const ISOMER_ALIASES: Array<{ symbols: string[]; aliases: string[] }> = [
+  { symbols: ['d8', 'd8thc', 'delta8', 'delta8thc'], aliases: ['d8', 'd8 thc', 'delta 8', 'delta 8 thc'] },
+  { symbols: ['d10', 'd10thc', 'delta10', 'delta10thc'], aliases: ['d10', 'd10 thc', 'delta 10', 'delta 10 thc'] },
+];
 
 /** Siglas compostas com hífen: "CBD-A" é CBDA, não CBD. */
 const HYPHENATED_SYMBOL = /(?<![a-z0-9])(cbd|thc|cbg|cbc|cbn)-(va|a|v)(?![a-z0-9])/g;
@@ -178,18 +190,25 @@ function escapeRegExp(text: string): string {
 
 function aliasPattern(alias: string): RegExp {
   const body = escapeRegExp(alias).replace(/[\s-]+/g, '[\\s-]*');
-  return new RegExp(`(?<![a-z])${body}(?![a-z])`, 'g');
+  // Sinônimo com dígito ("d9", "delta 8") não pode casar dentro de um número ou código ("d90", "3d9").
+  const edge = /\d/.test(alias) ? 'a-z0-9' : 'a-z';
+  return new RegExp(`(?<![${edge}])${body}(?![${edge}])`, 'g');
 }
 
 function buildVocabulary(catalog: PhytocannabinoidRef[]): Vocabulary[] {
   return catalog.map((ref) => {
     const symbol = foldText(ref.normalizedName || ref.name);
     const aliases = new Set<string>();
-    // Sigla: curta, alfanumérica e com letra ("CBD", "THCV", "CBDP"). Termos livres só pelo nome completo.
-    if (/^[a-z0-9-]{2,10}$/.test(symbol) && /[a-z]/.test(symbol)) aliases.add(symbol);
+    // Sigla: curta, alfanumérica e com letra ("CBD", "THCV", "CBDP"), em até três partes ("D8 THC").
+    // Termos livres só pelo nome completo.
+    if (/^[a-z0-9]+(?:[ -][a-z0-9]+){0,2}$/.test(symbol) && symbol.length <= 12 && /[a-z]/.test(symbol)) aliases.add(symbol);
     const full = foldText(ref.fullName);
     if (full.length >= 6) aliases.add(full);
     for (const alias of KNOWN_ALIASES[symbol] ?? []) aliases.add(alias);
+    const compact = symbol.replace(/[ -]/g, '');
+    for (const isomer of ISOMER_ALIASES) {
+      if (isomer.symbols.includes(compact)) for (const alias of isomer.aliases) aliases.add(alias);
+    }
     return { ref, patterns: [...aliases].map(aliasPattern) };
   });
 }
