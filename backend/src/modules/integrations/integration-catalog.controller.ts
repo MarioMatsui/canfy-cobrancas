@@ -8,6 +8,10 @@ import { RequireIntegrationScopes } from './integration-scopes.decorator';
 
 class CatalogQueryDto extends ListProductsDto {}
 
+/** Contrato público: sigla e nome completo. A origem (AUTO/MANUAL) é dado administrativo e não sai daqui. */
+const publicPhytocannabinoids = (items: Array<{ id: string; name: string; fullName: string | null }>) =>
+  items.map(item => ({ id: item.id, name: item.name, fullName: item.fullName }));
+
 @ApiTags('Integration catalog')
 @ApiSecurity('canfy-integration-key')
 @Controller('integrations/v1/catalog')
@@ -27,7 +31,9 @@ export class IntegrationCatalogController {
     return {
       data: result.data.map(product => ({
         id: product.id, name: product.name, sku: product.sku,
-        description: product.description, brand: product.brand, phytocannabinoids: product.phytocannabinoids,
+        description: product.description, brand: product.brand,
+        // `spectrum`: FULL_SPECTRUM | BROAD_SPECTRUM | ISOLATE | null (não informado).
+        spectrum: product.spectrum, phytocannabinoids: publicPhytocannabinoids(product.phytocannabinoids),
         imageUrl: product.imageUrl, coaUrl: product.coaUrl, coaBatch: product.coaBatch,
         coaAnalyzedAt: product.coaAnalyzedAt, coaValidUntil: product.coaValidUntil,
         createdAt: product.createdAt, updatedAt: product.updatedAt,
@@ -52,7 +58,8 @@ export class IntegrationCatalogController {
   async detail(@Param('id', new ParseUUIDPipe({version:'4'})) id: string) {
     const product = await this.products.findOne(id);
     return {
-      id:product.id, name:product.name,sku:product.sku,description:product.description,brand:product.brand,phytocannabinoids:product.phytocannabinoids,
+      id:product.id, name:product.name,sku:product.sku,description:product.description,brand:product.brand,
+      spectrum:product.spectrum,phytocannabinoids:publicPhytocannabinoids(product.phytocannabinoids),
       imageUrl:product.imageUrl,coaUrl:product.coaUrl,coaBatch:product.coaBatch,
       coaAnalyzedAt:product.coaAnalyzedAt,coaValidUntil:product.coaValidUntil,
       createdAt:product.createdAt,updatedAt:product.updatedAt,

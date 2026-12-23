@@ -33,6 +33,25 @@ export enum ProductFulfillmentTypeDto {
   INTERNATIONAL = 'INTERNATIONAL',
 }
 
+export enum ProductSpectrumDto {
+  FULL_SPECTRUM = 'FULL_SPECTRUM',
+  BROAD_SPECTRUM = 'BROAD_SPECTRUM',
+  ISOLATE = 'ISOLATE',
+}
+
+/** Filtro de espectro: os valores do produto mais UNKNOWN (produtos sem espectro informado). */
+export enum ProductSpectrumFilterDto {
+  FULL_SPECTRUM = 'FULL_SPECTRUM',
+  BROAD_SPECTRUM = 'BROAD_SPECTRUM',
+  ISOLATE = 'ISOLATE',
+  UNKNOWN = 'UNKNOWN',
+}
+
+export enum ProductClassificationSourceDto {
+  AUTO = 'AUTO',
+  MANUAL = 'MANUAL',
+}
+
 export enum ProductAdminStatusDto {
   ACTIVE = 'ACTIVE',
   INACTIVE = 'INACTIVE',
@@ -70,6 +89,14 @@ export class ListProductsDto {
   @IsOptional()
   @IsEnum(['any', 'all'])
   phytocannabinoidMode?: 'any' | 'all';
+
+  @ApiPropertyOptional({
+    enum: ProductSpectrumFilterDto,
+    description: 'Espectro comercial. UNKNOWN retorna os produtos sem espectro informado.',
+  })
+  @IsOptional()
+  @IsEnum(ProductSpectrumFilterDto)
+  spectrum?: ProductSpectrumFilterDto;
 
   @IsOptional() @IsString() @MaxLength(120) brand?: string;
   @IsOptional() @Transform(({value}) => value === true || value === 'true') @IsBoolean() hasImage?: boolean;
@@ -146,6 +173,26 @@ export class CreateProductDto {
   @Type(() => PhytocannabinoidInputDto)
   phytocannabinoids?: PhytocannabinoidInputDto[];
 
+  @ApiPropertyOptional({
+    enum: ProductSpectrumDto,
+    nullable: true,
+    description:
+      'Correção manual do espectro (null = não informado). Ao ser enviado, a origem passa a MANUAL e a ' +
+      'classificação automática deixa de alterar o valor.',
+  })
+  @IsOptional()
+  @IsEnum(ProductSpectrumDto)
+  spectrum?: ProductSpectrumDto | null;
+
+  @ApiPropertyOptional({
+    enum: ProductClassificationSourceDto,
+    description:
+      'AUTO devolve o espectro à classificação automática (não envie `spectrum` junto). ' +
+      'MANUAL fixa o valor atual.',
+  })
+  @IsOptional()
+  @IsEnum(ProductClassificationSourceDto)
+  spectrumSource?: ProductClassificationSourceDto;
 
   @ApiPropertyOptional({ description: 'Marca comercial, distinta da subconta fornecedora' })
   @IsOptional()
@@ -258,6 +305,26 @@ export class UpdateProductDto {
   @Type(() => PhytocannabinoidInputDto)
   phytocannabinoids?: PhytocannabinoidInputDto[];
 
+  @ApiPropertyOptional({
+    enum: ProductSpectrumDto,
+    nullable: true,
+    description:
+      'Correção manual do espectro (null = não informado). Ao ser enviado, a origem passa a MANUAL e a ' +
+      'classificação automática deixa de alterar o valor.',
+  })
+  @IsOptional()
+  @IsEnum(ProductSpectrumDto)
+  spectrum?: ProductSpectrumDto | null;
+
+  @ApiPropertyOptional({
+    enum: ProductClassificationSourceDto,
+    description:
+      'AUTO devolve o espectro à classificação automática (não envie `spectrum` junto). ' +
+      'MANUAL fixa o valor atual.',
+  })
+  @IsOptional()
+  @IsEnum(ProductClassificationSourceDto)
+  spectrumSource?: ProductClassificationSourceDto;
 
   @ApiPropertyOptional({ description: 'Marca comercial, distinta da subconta fornecedora' })
   @IsOptional()

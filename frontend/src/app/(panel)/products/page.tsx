@@ -64,6 +64,17 @@ type Product = {
   eligibilityIssues: string[];
   supplier: Supplier | null;
   phytocannabinoids: Phytocannabinoid[];
+  spectrum?: ProductSpectrum | null;
+  spectrumSource?: 'AUTO' | 'MANUAL';
+};
+
+type ProductSpectrum = 'FULL_SPECTRUM' | 'BROAD_SPECTRUM' | 'ISOLATE';
+/** AUTO = classificação automática pelo cadastro; NONE = "Não informado" fixado manualmente. */
+type SpectrumChoice = 'AUTO' | ProductSpectrum | 'NONE';
+const spectrumLabel: Record<ProductSpectrum, string> = {
+  FULL_SPECTRUM: 'Full Spectrum',
+  BROAD_SPECTRUM: 'Broad Spectrum',
+  ISOLATE: 'Isolado',
 };
 
 type PageResponse = {
@@ -98,6 +109,7 @@ type FormState = {
   coaAnalyzedAt: string;
   coaValidUntil: string;
   productType: ProductType | '';
+  spectrum: SpectrumChoice;
   supplierSubaccountId: string;
   defaultPrice: string;
   weightKg: string;
@@ -119,6 +131,7 @@ const emptyForm = (): FormState => ({
   coaAnalyzedAt: '',
   coaValidUntil: '',
   productType: '',
+  spectrum: 'AUTO',
   supplierSubaccountId: '',
   defaultPrice: '',
   weightKg: '',
@@ -350,6 +363,7 @@ export default function ProductsPage() {
       coaAnalyzedAt: product.coaAnalyzedAt?.slice(0,10) || '',
       coaValidUntil: product.coaValidUntil?.slice(0,10) || '',
       productType: product.productType || '',
+      spectrum: product.spectrumSource === 'MANUAL' ? (product.spectrum ?? 'NONE') : 'AUTO',
       supplierSubaccountId: product.supplierSubaccountId || '',
       defaultPrice:
         product.supplier?.fulfillmentType === 'INTERNATIONAL' &&
@@ -402,6 +416,10 @@ export default function ProductsPage() {
     coaAnalyzedAt: form.coaAnalyzedAt || null,
     coaValidUntil: form.coaValidUntil || null,
     productType: form.productType,
+    // Automático: o servidor classifica pelo nome/descrição. Qualquer outra opção é correção manual.
+    ...(form.spectrum === 'AUTO'
+      ? { spectrumSource: 'AUTO' as const }
+      : { spectrum: form.spectrum === 'NONE' ? null : form.spectrum }),
     supplierSubaccountId: form.supplierSubaccountId,
     defaultPrice: Number(form.defaultPrice),
     weightKg: form.weightKg ? Number(form.weightKg) : undefined,
@@ -813,6 +831,26 @@ export default function ProductsPage() {
                         <option key={value} value={value}>{label}</option>
                       ))}
                     </select>
+                  </Field>
+                  <Field label="Espectro">
+                    <select
+                      value={form.spectrum}
+                      onChange={(event) => setForm((current) => ({ ...current, spectrum: event.target.value as SpectrumChoice }))}
+                      className="w-full rounded-lg border px-3 py-2 text-sm"
+                    >
+                      <option value="AUTO">Automático (pelo nome e descrição)</option>
+                      {Object.entries(spectrumLabel).map(([value, label]) => (
+                        <option key={value} value={value}>{label}</option>
+                      ))}
+                      <option value="NONE">Não informado</option>
+                    </select>
+                    <p className="mt-1 text-xs text-gray-500">
+                      {form.spectrum === 'AUTO'
+                        ? editing && editing.spectrumSource !== 'MANUAL'
+                          ? `Classificação atual: ${editing.spectrum ? spectrumLabel[editing.spectrum] : 'Não informado'}. É recalculada ao salvar.`
+                          : 'Definido ao salvar, somente quando o cadastro informa o espectro de forma explícita.'
+                        : 'Correção manual: não é alterada pela classificação automática.'}
+                    </p>
                   </Field>
                   <div className="md:col-span-2">
                     <Field label="Descrição">

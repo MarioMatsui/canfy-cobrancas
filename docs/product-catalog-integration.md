@@ -27,3 +27,6 @@ Validar em homologação (nacional/internacional, ativo/inativo, falta COA/image
 
 ## Modalidade Canfy
 Produtos do catálogo são sempre Nacionais ou Internacionais (herdam a modalidade do fornecedor) e nunca podem ser classificados como Canfy; o banco impõe isso por CHECK. A modalidade Canfy existe apenas para itens avulsos de cobrança, sem fornecedor externo. Regras, contrato de API e procedimento de ativação: [modalidade-canfy.md](modalidade-canfy.md).
+
+## Espectro e fitocanabinoides
+O catálogo já publicava `phytocannabinoids` por produto e já aceitava `phytocannabinoidIds` e `phytocannabinoidMode`; passou a publicar também `spectrum`, a aceitar o filtro `spectrum` e a devolver `facets.phytocannabinoids` e `facets.spectra`. A classificação é automática, determinística e feita no próprio Canfy Cobranças ao criar ou editar o produto; os produtos legados são preenchidos por procedimento controlado com simulação prévia. Regras, contrato, auditoria, concorrência, preenchimento, reversão por execução e runbook de publicação: [product-classification.md](product-classification.md).

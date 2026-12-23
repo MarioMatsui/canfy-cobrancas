@@ -238,6 +238,21 @@ model Customer {
 // CATALOGO DE PRODUTOS — NOVA
 // =====================================================================
 
+/// Espectro comercial do extrato. Nulo = não informado (sem evidência suficiente no cadastro).
+enum ProductSpectrum {
+  FULL_SPECTRUM
+  BROAD_SPECTRUM
+  ISOLATE
+}
+
+/// Origem de um atributo classificado do produto.
+/// AUTO: derivado do cadastro pelas regras determinísticas e recalculado quando ele muda.
+/// MANUAL: definido por um administrador; a automação nunca o altera.
+enum ProductClassificationSource {
+  AUTO
+  MANUAL
+}
+
 model Product {
   id                   String          @id @default(uuid())
   name                 String
@@ -256,6 +271,10 @@ model Product {
   priceCurrency        ProductPriceCurrency @default(BRL) @map("price_currency")
   /// Tipo comercial do catálogo. Nullable para preservar produtos legados até serem revisados.
   productType          ProductType?         @map("product_type")
+  /// Espectro comercial (Full/Broad/Isolado). Nulo = não informado; nunca há valor padrão.
+  spectrum             ProductSpectrum?     @map("spectrum")
+  /// AUTO acompanha nome/descrição/SKU; MANUAL preserva a correção de um administrador.
+  spectrumSource       ProductClassificationSource @default(AUTO) @map("spectrum_source")
   /// Peso em kg (API Melhor Envio). Nulo = usa default_package_weight_kg de settings.
   weightKg             Decimal?        @map("weight_kg") @db.Decimal(8, 3)
   /// Dimensoes em cm. Nulas = usa a caixa padrao de settings.
@@ -272,9 +291,12 @@ model Product {
   supplier    Subaccount?  @relation(fields: [supplierSubaccountId], references: [id], onDelete: SetNull)
   chargeItems ChargeItem[]
   phytocannabinoids ProductPhytocannabinoid[]
+  phytocannabinoidSuppressions ProductPhytocannabinoidSuppression[]
+  classificationChanges        ProductClassificationChange[]
 
   @@index([supplierSubaccountId])
   @@index([productType])
+  @@index([spectrum])
   @@index([active])
   @@index([brand])
   @@map("products")
@@ -294,6 +316,8 @@ model Phytocannabinoid {
   updatedAt      DateTime @default(now()) @updatedAt @map("updated_at") @db.Timestamptz(6)
 
   products ProductPhytocannabinoid[]
+  suppressions ProductPhytocannabinoidSuppression[]
+  classificationChanges ProductClassificationChange[]
 
   @@map("phytocannabinoids")
 }
@@ -301,6 +325,9 @@ model Phytocannabinoid {
 model ProductPhytocannabinoid {
   productId         String @map("product_id")
   phytocannabinoidId String @map("phytocannabinoid_id")
+  /// MANUAL: associação feita por um administrador (inclui todas as anteriores a esta coluna).
+  /// AUTO: identificada no nome/descrição; acompanha o cadastro e nunca substitui as manuais.
+  source             ProductClassificationSource @default(MANUAL)
 
   product          Product         @relation(fields: [productId], references: [id], onDelete: Cascade)
   phytocannabinoid Phytocannabinoid @relation(fields: [phytocannabinoidId], references: [id], onDelete: Restrict)
@@ -308,6 +335,65 @@ model ProductPhytocannabinoid {
   @@id([productId, phytocannabinoidId])
   @@index([phytocannabinoidId])
   @@map("product_phytocannabinoids")
+}
+
+/// Fitocanabinoide que um administrador retirou deliberadamente de um produto.
+/// A identificação automática não o associa de novo, ainda que o texto o cite.
+model ProductPhytocannabinoidSuppression {
+  productId          String   @map("product_id")
+  phytocannabinoidId String   @map("phytocannabinoid_id")
+  createdAt          DateTime @default(now()) @map("created_at") @db.Timestamptz(6)
+
+  product          Product          @relation(fields: [productId], references: [id], onDelete: Cascade)
+  phytocannabinoid Phytocannabinoid @relation(fields: [phytocannabinoidId], references: [id], onDelete: Cascade)
+
+  @@id([productId, phytocannabinoidId])
+  @@map("product_phytocannabinoid_suppressions")
+}
+
+/// O que uma alteração do preenchimento em lote fez a um produto.
+enum ProductClassificationChangeKind {
+  SPECTRUM
+  LINK_ADDED
+  LINK_REMOVED
+}
+
+/// Uma execução gravada do preenchimento em lote (`classify-products db --apply`).
+/// Existe para auditoria e para desfazer somente o que aquela execução alterou.
+model ProductClassificationRun {
+  id         String    @id @default(uuid())
+  startedAt  DateTime  @default(now()) @map("started_at") @db.Timestamptz(6)
+  finishedAt DateTime? @map("finished_at") @db.Timestamptz(6)
+  /// Preenchido quando a reversão da execução foi aplicada.
+  revertedAt DateTime? @map("reverted_at") @db.Timestamptz(6)
+
+  changes ProductClassificationChange[]
+
+  @@map("product_classification_runs")
+}
+
+/// Diário do preenchimento em lote: uma linha por alteração gravada, na mesma transação da alteração.
+model ProductClassificationChange {
+  id                 Int                             @id @default(autoincrement())
+  runId              String                          @map("run_id")
+  productId          String                          @map("product_id")
+  kind               ProductClassificationChangeKind
+  phytocannabinoidId String?                         @map("phytocannabinoid_id")
+  previousSpectrum   ProductSpectrum?                @map("previous_spectrum")
+  newSpectrum        ProductSpectrum?                @map("new_spectrum")
+  /// `updated_at` do produto no momento da alteração (o lote não o modifica). Se o produto foi salvo
+  /// depois, o valor difere e a reversão preserva o estado atual.
+  productUpdatedAt   DateTime                        @map("product_updated_at") @db.Timestamptz(6)
+  createdAt          DateTime                        @default(now()) @map("created_at") @db.Timestamptz(6)
+  revertedAt         DateTime?                       @map("reverted_at") @db.Timestamptz(6)
+
+  run              ProductClassificationRun @relation(fields: [runId], references: [id], onDelete: Cascade)
+  product          Product                  @relation(fields: [productId], references: [id], onDelete: Cascade)
+  phytocannabinoid Phytocannabinoid?        @relation(fields: [phytocannabinoidId], references: [id], onDelete: Cascade)
+
+  @@index([runId])
+  @@index([productId])
+  @@map("product_classification_changes")
 }
 
 // =====================================================================
