@@ -39,6 +39,8 @@ describe('ProductsService', () => {
     widthCm: null,
     lengthCm: null,
     fulfillmentType: FulfillmentType.NATIONAL,
+    spectrum: null,
+    spectrumSource: 'AUTO',
     active: true,
     createdAt: new Date(),
     updatedAt: new Date(),
@@ -61,10 +63,16 @@ describe('ProductsService', () => {
         findFirst: jest.fn(),
       },
       phytocannabinoid: {
-        findMany: jest.fn(),
+        findMany: jest.fn().mockResolvedValue([]),
         createMany: jest.fn(),
       },
       productPhytocannabinoid: {
+        findMany: jest.fn().mockResolvedValue([]),
+        deleteMany: jest.fn(),
+        createMany: jest.fn(),
+        updateMany: jest.fn(),
+      },
+      productPhytocannabinoidSuppression: {
         findMany: jest.fn().mockResolvedValue([]),
         deleteMany: jest.fn(),
         createMany: jest.fn(),
@@ -276,13 +284,10 @@ describe('ProductsService', () => {
     });
 
     expect(prisma.$transaction).toHaveBeenCalledTimes(1);
-    expect(prisma.product.create).toHaveBeenCalledWith(expect.objectContaining({
-      data: expect.objectContaining({
-        phytocannabinoids: {
-          create: ids.map(phytocannabinoidId => ({ phytocannabinoidId })),
-        },
-      }),
-    }));
+    expect(prisma.productPhytocannabinoid.createMany).toHaveBeenCalledWith({
+      data: ids.map(phytocannabinoidId => ({ productId: product().id, phytocannabinoidId, source: 'MANUAL' })),
+      skipDuplicates: true,
+    });
     expect(result.phytocannabinoids.map((item: any) => item.name)).toEqual(['CBD', 'CBG', 'CBN']);
   });
 
@@ -308,11 +313,10 @@ describe('ProductsService', () => {
       data: [{ normalizedName: 'cbl', name: 'CBL', isDefault: false }],
       skipDuplicates: true,
     });
-    expect(prisma.product.create).toHaveBeenCalledWith(expect.objectContaining({
-      data: expect.objectContaining({
-        phytocannabinoids: { create: [{ phytocannabinoidId: id }] },
-      }),
-    }));
+    expect(prisma.productPhytocannabinoid.createMany).toHaveBeenCalledWith({
+      data: [{ productId: product().id, phytocannabinoidId: id, source: 'MANUAL' }],
+      skipDuplicates: true,
+    });
   });
 
   it('reutiliza termo que corresponde ao nome completo oficial', async () => {
@@ -333,20 +337,26 @@ describe('ProductsService', () => {
     });
 
     expect(prisma.phytocannabinoid.createMany).not.toHaveBeenCalled();
-    expect(prisma.product.create).toHaveBeenCalledWith(expect.objectContaining({
-      data: expect.objectContaining({ phytocannabinoids: { create: [{ phytocannabinoidId: id }] } }),
-    }));
+    expect(prisma.productPhytocannabinoid.createMany).toHaveBeenCalledWith({
+      data: [{ productId: product().id, phytocannabinoidId: id, source: 'MANUAL' }],
+      skipDuplicates: true,
+    });
   });
 
   it('PATCH sem fitocanabinoides não modifica relações existentes', async () => {
     prisma.product.findUnique.mockResolvedValue(product());
     prisma.subaccount.findFirst.mockResolvedValue(supplier());
     prisma.product.update.mockResolvedValue(product());
+    prisma.productPhytocannabinoid.findMany.mockResolvedValue([
+      { phytocannabinoidId: '33333333-3333-4333-8333-333333333331', source: 'MANUAL' },
+    ]);
 
     await service.update(product().id, { brand: 'Nova marca' });
 
-    expect(prisma.$transaction).not.toHaveBeenCalled();
     expect(prisma.product.update.mock.calls[0][0].data).not.toHaveProperty('phytocannabinoids');
+    expect(prisma.productPhytocannabinoid.deleteMany).not.toHaveBeenCalled();
+    expect(prisma.productPhytocannabinoid.createMany).not.toHaveBeenCalled();
+    expect(prisma.productPhytocannabinoidSuppression.createMany).not.toHaveBeenCalled();
   });
 
   it('PATCH com lista vazia remove as associações existentes', async () => {
@@ -362,6 +372,11 @@ describe('ProductsService', () => {
       where: { productId: product().id, phytocannabinoidId: { in: [id] } },
     });
     expect(prisma.productPhytocannabinoid.createMany).not.toHaveBeenCalled();
+    // A retirada é deliberada: a identificação automática não associa de novo.
+    expect(prisma.productPhytocannabinoidSuppression.createMany).toHaveBeenCalledWith({
+      data: [{ productId: product().id, phytocannabinoidId: id }],
+      skipDuplicates: true,
+    });
   });
 
   it('rejeita UUID inexistente e tags repetidas sem persistir o produto', async () => {
@@ -414,13 +429,14 @@ describe('ProductsService', () => {
     await service.update(legacy.id, { phytocannabinoids: [] });
 
     expect(prisma.subaccount.findFirst).not.toHaveBeenCalled();
-    expect(prisma.product.update).toHaveBeenCalledWith({
-      where: { id: legacy.id },
-      data: { updatedAt: expect.any(Date) },
-    });
+    expect(prisma.product.update).toHaveBeenCalledTimes(1);
+    const { where, data } = prisma.product.update.mock.calls[0][0];
+    expect(where).toEqual({ id: legacy.id });
+    // Só metadados de classificação: nada de fornecedor, tipo, preço ou moeda.
+    expect(Object.keys(data).sort()).toEqual(['spectrum', 'spectrumSource', 'updatedAt']);
     expect(prisma.productPhytocannabinoid.findMany).toHaveBeenCalledWith({
       where: { productId: legacy.id },
-      select: { phytocannabinoidId: true },
+      select: { phytocannabinoidId: true, source: true },
     });
   });
 
@@ -441,8 +457,152 @@ describe('ProductsService', () => {
       where: { productId: product().id, phytocannabinoidId: { in: [cbg] } },
     });
     expect(prisma.productPhytocannabinoid.createMany).toHaveBeenCalledWith({
-      data: [{ productId: product().id, phytocannabinoidId: thc }],
+      data: [{ productId: product().id, phytocannabinoidId: thc, source: 'MANUAL' }],
       skipDuplicates: true,
+    });
+  });
+
+  describe('classificação automática de espectro e fitocanabinoides', () => {
+    const CBD = '00000000-0000-4000-8000-000000000001';
+    const THC = '00000000-0000-4000-8000-000000000002';
+    const CBN = '00000000-0000-4000-8000-000000000004';
+    const catalog = [
+      { id: CBD, name: 'CBD', normalizedName: 'cbd', fullName: 'Canabidiol' },
+      { id: THC, name: 'THC', normalizedName: 'thc', fullName: 'Tetrahidrocanabinol' },
+      { id: CBN, name: 'CBN', normalizedName: 'cbn', fullName: 'Canabinol' },
+    ];
+    const input = (overrides: Record<string, unknown> = {}) => ({
+      name: 'Alma Lab Broad Spectrum Sleep Oil 750mg CBN + 750mg CBD/30ml',
+      description: 'Espectro: Broad Spectrum\n1 gota = 1,25 mg CBD + 1,25 mg CBN + 0,05 mg melatonina',
+      productType: 'OIL' as any,
+      supplierSubaccountId: supplier().id,
+      defaultPrice: 60,
+      ...overrides,
+    });
+
+    beforeEach(() => {
+      prisma.subaccount.findFirst.mockResolvedValue(supplier());
+      prisma.phytocannabinoid.findMany.mockResolvedValue(catalog);
+      prisma.product.create.mockImplementation(async ({ data }: any) => product(data));
+      prisma.product.findUnique.mockResolvedValue(product());
+      prisma.product.update.mockResolvedValue(product());
+    });
+
+    it('ao criar, grava o espectro detectado como AUTO e associa os compostos declarados, sem alterar o texto', async () => {
+      await service.create(input());
+
+      const { data } = prisma.product.create.mock.calls[0][0];
+      expect(data).toMatchObject({ spectrum: 'BROAD_SPECTRUM', spectrumSource: 'AUTO' });
+      expect(data.name).toBe(input().name);
+      expect(data.description).toBe(input().description);
+      expect(prisma.productPhytocannabinoid.createMany).toHaveBeenCalledWith({
+        data: [
+          { productId: product().id, phytocannabinoidId: CBD, source: 'AUTO' },
+          { productId: product().id, phytocannabinoidId: CBN, source: 'AUTO' },
+        ],
+        skipDuplicates: true,
+      });
+    });
+
+    it('sem evidência não inventa espectro nem compostos', async () => {
+      await service.create(input({ name: 'Canna River Calm Tincture 7500mg/60ml', description: null }));
+
+      expect(prisma.product.create.mock.calls[0][0].data).toMatchObject({ spectrum: null, spectrumSource: 'AUTO' });
+      expect(prisma.productPhytocannabinoid.createMany).not.toHaveBeenCalled();
+    });
+
+    it('espectro enviado é correção manual e não é recalculado em salvamentos seguintes', async () => {
+      await service.create(input({ spectrum: 'FULL_SPECTRUM' }));
+      expect(prisma.product.create.mock.calls[0][0].data).toMatchObject({
+        spectrum: 'FULL_SPECTRUM', spectrumSource: 'MANUAL',
+      });
+
+      prisma.product.findUnique.mockResolvedValue(product({ spectrum: 'FULL_SPECTRUM', spectrumSource: 'MANUAL' }));
+      await service.update(product().id, { name: 'Broad Spectrum Oil' });
+      const { data } = prisma.product.update.mock.calls[0][0];
+      expect(data).not.toHaveProperty('spectrum');
+      expect(data).not.toHaveProperty('spectrumSource');
+    });
+
+    it('null explícito registra "não informado" como decisão manual', async () => {
+      await service.update(product().id, { spectrum: null });
+      expect(prisma.product.update.mock.calls[0][0].data).toMatchObject({ spectrum: null, spectrumSource: 'MANUAL' });
+    });
+
+    it('origem AUTO acompanha a alteração do nome; spectrumSource AUTO devolve à automação', async () => {
+      await service.update(product().id, { name: 'Óleo CBD Full Spectrum 3000 mg' });
+      expect(prisma.product.update.mock.calls[0][0].data).toMatchObject({
+        spectrum: 'FULL_SPECTRUM', spectrumSource: 'AUTO',
+      });
+
+      prisma.product.update.mockClear();
+      prisma.product.findUnique.mockResolvedValue(product({
+        name: 'CBD Isolate 1000mg', spectrum: 'FULL_SPECTRUM', spectrumSource: 'MANUAL',
+      }));
+      await service.update(product().id, { spectrumSource: 'AUTO' as any });
+      expect(prisma.product.update.mock.calls[0][0].data).toMatchObject({
+        spectrum: 'ISOLATE', spectrumSource: 'AUTO',
+      });
+    });
+
+    it('rejeita espectro manual junto com spectrumSource AUTO', async () => {
+      await expect(service.update(product().id, { spectrum: 'ISOLATE' as any, spectrumSource: 'AUTO' as any }))
+        .rejects.toBeInstanceOf(BadRequestException);
+      expect(prisma.product.update).not.toHaveBeenCalled();
+    });
+
+    it('associação AUTO sai quando o texto deixa de citar o composto; a MANUAL permanece', async () => {
+      prisma.product.findUnique.mockResolvedValue(product({ name: 'Óleo CBD + CBN' }));
+      prisma.productPhytocannabinoid.findMany.mockResolvedValue([
+        { phytocannabinoidId: CBD, source: 'AUTO' },
+        { phytocannabinoidId: CBN, source: 'AUTO' },
+        { phytocannabinoidId: THC, source: 'MANUAL' },
+      ]);
+
+      await service.update(product().id, { name: 'Óleo CBD' });
+
+      expect(prisma.productPhytocannabinoid.deleteMany).toHaveBeenCalledWith({
+        where: { productId: product().id, phytocannabinoidId: { in: [CBN] } },
+      });
+      expect(prisma.productPhytocannabinoid.createMany).not.toHaveBeenCalled();
+    });
+
+    it('composto retirado pelo administrador não volta, ainda que o nome o cite', async () => {
+      prisma.product.findUnique.mockResolvedValue(product({ name: 'Óleo CBD + CBN' }));
+      prisma.productPhytocannabinoid.findMany.mockResolvedValue([{ phytocannabinoidId: CBD, source: 'AUTO' }]);
+      prisma.productPhytocannabinoidSuppression.findMany.mockResolvedValue([{ phytocannabinoidId: CBN }]);
+
+      await service.update(product().id, { brand: 'Marca' });
+
+      expect(prisma.productPhytocannabinoid.createMany).not.toHaveBeenCalled();
+      expect(prisma.productPhytocannabinoid.deleteMany).not.toHaveBeenCalled();
+    });
+
+    it('"THC Free" no nome não associa THC', async () => {
+      await service.create(input({ name: 'Broad Spectrum CBD Oil THC Free 3000mg', description: null }));
+      expect(prisma.productPhytocannabinoid.createMany).toHaveBeenCalledWith({
+        data: [{ productId: product().id, phytocannabinoidId: CBD, source: 'AUTO' }],
+        skipDuplicates: true,
+      });
+    });
+
+    it('filtra por espectro no banco; UNKNOWN corresponde a espectro nulo', async () => {
+      prisma.product.findMany.mockResolvedValue([]);
+      prisma.product.count.mockResolvedValue(0);
+
+      await service.findAll({ spectrum: 'BROAD_SPECTRUM' as any });
+      expect(prisma.product.findMany.mock.calls[0][0].where.AND).toContainEqual({ spectrum: 'BROAD_SPECTRUM' });
+      expect(prisma.product.count.mock.calls[0][0].where.AND).toContainEqual({ spectrum: 'BROAD_SPECTRUM' });
+
+      await service.findAll({ spectrum: 'UNKNOWN' as any });
+      expect(prisma.product.findMany.mock.calls[1][0].where.AND).toContainEqual({ spectrum: null });
+    });
+
+    it('sem os novos parâmetros a consulta é a mesma de antes', async () => {
+      prisma.product.findMany.mockResolvedValue([]);
+      prisma.product.count.mockResolvedValue(0);
+      await service.findAll({});
+      expect(prisma.product.findMany.mock.calls[0][0].where).toEqual({});
     });
   });
 
