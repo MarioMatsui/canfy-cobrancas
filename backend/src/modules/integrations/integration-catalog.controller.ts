@@ -5,6 +5,7 @@ import { ListProductsDto } from '../products/products.dto';
 import { IntegrationApiKeyGuard } from './integration-api-key.guard';
 import { IntegrationScopesGuard } from './integration-scopes.guard';
 import { RequireIntegrationScopes } from './integration-scopes.decorator';
+import { IntegrationThrottle } from './integration-throttle';
 
 class CatalogQueryDto extends ListProductsDto {}
 
@@ -14,6 +15,7 @@ const publicPhytocannabinoids = (items: Array<{ id: string; name: string; fullNa
 
 @ApiTags('Integration catalog')
 @ApiSecurity('canfy-integration-key')
+@IntegrationThrottle()
 @Controller('integrations/v1/catalog')
 @UseGuards(IntegrationApiKeyGuard, IntegrationScopesGuard)
 @RequireIntegrationScopes('catalog:read')

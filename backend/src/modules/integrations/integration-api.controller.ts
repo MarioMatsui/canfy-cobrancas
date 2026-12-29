@@ -43,9 +43,11 @@ import { IntegrationWriteService } from './integration-write.service';
 import { RequireIntegrationScopes } from './integration-scopes.decorator';
 import { IntegrationScopesGuard } from './integration-scopes.guard';
 import { AuthenticatedIntegration } from './integrations.service';
+import { IntegrationThrottle } from './integration-throttle';
 
 @ApiTags('Integration API v1')
 @ApiSecurity('canfy-integration-key')
+@IntegrationThrottle()
 @UseGuards(IntegrationApiKeyGuard, IntegrationScopesGuard)
 @Controller('integrations/v1')
 export class IntegrationApiController {
