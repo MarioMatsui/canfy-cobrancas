@@ -6,6 +6,28 @@ describe('IntegrationsService', () => {
   let stored: any;
 
   const prisma = {
+    // Simula o UPDATE ... WHERE ... RETURNING de authenticate(): só devolve a linha
+    // quando prefixo, hash, status e revogação conferem, e registra o uso.
+    $queryRaw: jest.fn(async (query: { values: unknown[] }) => {
+      const [keyPrefix, keyHash] = query.values;
+      if (
+        !stored ||
+        stored.keyPrefix !== keyPrefix ||
+        stored.keyHash !== keyHash ||
+        stored.status !== 'ACTIVE' ||
+        stored.revokedAt
+      ) {
+        return [];
+      }
+      stored = { ...stored, lastUsedAt: new Date() };
+      return [{
+        id: stored.id,
+        name: stored.name,
+        scopes: stored.scopes,
+        doctorOrganizationId: stored.doctorOrganizationId ?? null,
+        keyHash: stored.keyHash,
+      }];
+    }),
     integrationApiKey: {
       create: jest.fn(async ({ data }) => {
         stored = {
@@ -68,7 +90,10 @@ describe('IntegrationsService', () => {
 
     expect(authenticated.id).toBe('integration-1');
     expect(authenticated.scopes).toContain('charges:create');
-    expect(prisma.integrationApiKey.updateMany).toHaveBeenCalled();
+    // Uma única instrução valida e registra o uso (sem leitura prévia separada).
+    expect(prisma.$queryRaw).toHaveBeenCalledTimes(1);
+    expect(prisma.integrationApiKey.findUnique).not.toHaveBeenCalled();
+    expect(prisma.integrationApiKey.updateMany).not.toHaveBeenCalled();
     expect(stored.lastUsedAt).toBeInstanceOf(Date);
   });
 
@@ -81,6 +106,15 @@ describe('IntegrationsService', () => {
     await expect(service.authenticate(created.secretKey + 'x')).rejects.toThrow(
       'Credencial de integração inválida',
     );
+    // Formato inválido nem chega ao banco.
+    expect(prisma.$queryRaw).not.toHaveBeenCalled();
+
+    // Prefixo existente com segredo errado: mesmo erro genérico, sem registrar uso.
+    const wrongSecret = created.secretKey.slice(0, -1) + (created.secretKey.endsWith('A') ? 'B' : 'A');
+    await expect(service.authenticate(wrongSecret)).rejects.toThrow(
+      'Credencial de integração inválida',
+    );
+    expect(stored.lastUsedAt).toBeNull();
 
     await service.revoke('integration-1');
     await expect(service.authenticate(created.secretKey)).rejects.toThrow(
