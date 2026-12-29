@@ -2,7 +2,7 @@ import { Logger } from '@nestjs/common';
 import { OrderStatus, PaymentStatus, Prisma, PrismaClient } from '@prisma/client';
 import { randomUUID } from 'node:crypto';
 import { AsaasApiException, AsaasService } from '../asaas/asaas.service';
-import { PrismaService } from '../common/prisma/prisma.service';
+import { PrismaService, prismaTransactionOptions } from '../common/prisma/prisma.service';
 
 /**
  * Banco de testes descartável. Por segurança, recusa qualquer URL cujo nome de
@@ -22,7 +22,11 @@ export function integrationDatabaseUrl(): string {
 export function createPrisma(): PrismaService {
   const url = integrationDatabaseUrl();
   process.env.DATABASE_URL = url;
-  return new PrismaClient({ datasources: { db: { url } } }) as PrismaService;
+  // Mesmos limites de transação do PrismaService da aplicação.
+  return new PrismaClient({
+    datasources: { db: { url } },
+    transactionOptions: prismaTransactionOptions(),
+  }) as PrismaService;
 }
 
 export async function resetDatabase(prisma: PrismaClient): Promise<void> {
