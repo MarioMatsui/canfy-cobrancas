@@ -119,6 +119,40 @@ dá um retrato coerente sem esse risco.
 Nenhuma cotação com mais de 30 s é servida e a criação de cobrança continua usando somente a
 cotação ao vivo. A decisão anterior de não guardar falhas foi mantida (ver proposta em H).
 
+### MsgDesk (repositório `msgdesk`, branch `claude/exciting-hamilton-b0nskl`)
+
+Oito commits, independentes do Canfy (nenhum parâmetro ou campo novo da API é usado):
+
+| Alteração | Efeito |
+|---|---|
+| Timeout de 15 s cobre a leitura do corpo | Uma resposta que envia cabeçalhos e trava deixa de prender a requisição |
+| Leitura do corpo própria (`readBody.ts`) | No Node 22, com `redirect: 'error'`, o abort não interrompia uma leitura em andamento (medido) |
+| `redirect: 'error'` e URL base validada | A chave de integração nunca segue um redirecionamento nem trafega em `http` (exceto `localhost` em testes) |
+| `X-Request-Id` | Enviado em toda chamada ao Canfy e registrado nos logs de erro |
+| Log de falha ao criar cobrança | Só status, código e request id (antes podia conter CPF, nome e valores) |
+| Erros do catálogo em pt-BR | 429 e timeout com mensagem estável; `Retry-After` do Canfy repassado |
+| Busca restrita em paralelo | Primeira página sozinha, as demais com até 3 requisições simultâneas; mesma validação em cada página e falha fechada |
+| Atualização em segundo plano | Falha silenciosa não derruba a tela; ao voltar à aba só recarrega dados com 15 s ou mais |
+
+Conferir antes de publicar o MsgDesk (não foi possível verificar o ambiente da Netlify):
+
+- `CANFY_API_URL` de produção precisa ser `https://`; caso contrário todas as chamadas passam a
+  falhar fechadas.
+- Essa URL não pode responder com redirecionamento (barra final, troca de host): agora é erro.
+
+Mudanças de comportamento do MsgDesk:
+
+- Ao voltar à aba com dados de menos de 15 s não há nova consulta; um produto que ficou
+  indisponível nesse intervalo só sai da tela na atualização seguinte (até 45 s). A proteção do
+  servidor não muda.
+- A busca restrita faz o mesmo número de requisições, porém em rajada (até 3 simultâneas), contra
+  o limite de 30 por minuto do Canfy. Com o catálogo atual (251 produtos) são 2 requisições.
+
+Testes do MsgDesk: 37 scripts sem falhas antes e depois; `test:canfy-client` novo (14 testes);
+`test:catalog-roles` de 51 para 58; `type-check` e `build` sem erros; e2e em Chromium sem falhas.
+`lint` já falhava antes (formatação) e o número de erros não aumentou. Não executado: e2e em
+Firefox e WebKit; `test:canfy-client` ainda não está no CI.
+
 ## D. Desempenho antes e depois
 
 Ambiente local, atraso de 130 ms por ida ao banco, pool de 5 conexões, 20 amostras por cenário.
@@ -175,7 +209,7 @@ Varredura de segredos: nenhum segredo real na árvore nem no histórico (285 com
 
 | Suíte | Antes | Depois |
 |---|---|---|
-| Unitários do backend | 52 suítes, 689 testes | 56 suítes, 754 testes |
+| Unitários do backend | 52 suítes, 689 testes | 56 suítes, 761 testes |
 | Integração (PostgreSQL e Redis reais) | 8 suítes, 110 testes | 11 suítes, 135 testes |
 | Painel | — | `tsc`, `lint` e `build` sem erros; 38 verificações em navegador |
 
