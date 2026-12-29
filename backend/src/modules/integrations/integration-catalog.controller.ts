@@ -23,10 +23,10 @@ export class IntegrationCatalogController {
   @Get('products')
   @ApiOperation({ summary: 'Catálogo administrativo paginado, incluindo inativos e pendentes' })
   async list(@Query() query: CatalogQueryDto) {
-    const [result, summary, facets] = await Promise.all([
+    // `summary` e `facets` dependem só de `eligible` e vêm de uma única instrução SQL.
+    const [result, { summary, facets }] = await Promise.all([
       this.products.findAll(query),
-      this.products.catalogSummary(query.eligible === true),
-      this.products.catalogFacets(query.eligible === true),
+      this.products.catalogOverview(query.eligible === true),
     ]);
     return {
       data: result.data.map(product => ({
