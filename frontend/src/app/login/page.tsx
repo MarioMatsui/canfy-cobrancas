@@ -2,6 +2,7 @@
 
 import { useState } from 'react';
 import { useRouter } from 'next/navigation';
+import { useQueryClient } from '@tanstack/react-query';
 import { Eye, EyeOff } from 'lucide-react';
 import toast from 'react-hot-toast';
 import api from '@/lib/api';
@@ -10,6 +11,7 @@ import { useAuth } from '@/contexts/auth';
 export default function LoginPage() {
   const router = useRouter();
   const { refetchUser } = useAuth();
+  const queryClient = useQueryClient();
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
   const [showPassword, setShowPassword] = useState(false);
@@ -22,6 +24,8 @@ export default function LoginPage() {
     try {
       const { data } = await api.post('/auth/login', { email, password });
       localStorage.setItem('token', data.access_token);
+      // Novo login: descarta dados em cache de um usuário anterior.
+      queryClient.clear();
       toast.success('Login realizado com sucesso!');
       await refetchUser();
       router.push('/dashboard');

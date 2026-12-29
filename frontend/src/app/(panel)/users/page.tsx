@@ -7,6 +7,7 @@ import toast from 'react-hot-toast';
 import { Plus, Trash2, Shield, Headphones, X } from 'lucide-react';
 import { useAuth } from '@/contexts/auth';
 import { useRouter } from 'next/navigation';
+import { QueryError } from '@/components/query-error';
 
 interface User {
   id: string;
@@ -26,7 +27,7 @@ export default function UsersPage() {
   const [formPassword, setFormPassword] = useState('');
   const [formRole, setFormRole] = useState<'ADMIN' | 'ATTENDANT'>('ATTENDANT');
 
-  const { data: users = [], isLoading } = useQuery<User[]>({
+  const { data: users = [], isLoading, isError, isFetching, refetch } = useQuery<User[]>({
     queryKey: ['users'],
     queryFn: () => api.get('/users').then((r) => r.data),
     enabled: isAdmin,
@@ -191,6 +192,16 @@ export default function UsersPage() {
             {isLoading ? (
               <tr>
                 <td colSpan={5} className="px-6 py-8 text-center text-gray-500">Carregando...</td>
+              </tr>
+            ) : isError ? (
+              <tr>
+                <td colSpan={5} className="px-6 py-6">
+                  <QueryError
+                    message="Não foi possível carregar os usuários."
+                    onRetry={() => void refetch()}
+                    retrying={isFetching}
+                  />
+                </td>
               </tr>
             ) : users.length === 0 ? (
               <tr>

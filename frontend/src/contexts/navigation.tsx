@@ -29,10 +29,9 @@ export function NavigationProvider({ children }: { children: ReactNode }) {
   useEffect(() => {
     if (pathname !== lastPathRef.current) {
       lastPathRef.current = pathname;
-      // pathname changed -> the new page mounted. Hold the flag briefly so
-      // react-query has time to register its first fetch (if the page has no
-      // cached data) and the overlay does not flicker. Pages already in cache
-      // render immediately and never reach the overlay delay.
+      // pathname changed -> the new page mounted. Hold the flag briefly so the
+      // overlay does not flicker. Data loading is shown by each page itself and
+      // never keeps the overlay up (see global-loading-overlay.tsx).
       const t = setTimeout(() => setIsNavigating(false), 50);
       if (safetyTimeoutRef.current) {
         clearTimeout(safetyTimeoutRef.current);

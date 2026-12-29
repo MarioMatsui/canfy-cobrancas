@@ -1,7 +1,7 @@
 'use client';
 
 import { useEffect, useState } from 'react';
-import { useIsFetching, useIsMutating, useQueryClient } from '@tanstack/react-query';
+import { useIsMutating } from '@tanstack/react-query';
 import { Loader2 } from 'lucide-react';
 import { useNavigation } from '@/contexts/navigation';
 
@@ -10,25 +10,13 @@ import { useNavigation } from '@/contexts/navigation';
 const SHOW_DELAY_MS = 200;
 
 export function GlobalLoadingOverlay() {
-  const queryClient = useQueryClient();
-  // Só bloqueia a tela quando há uma carga SEM nenhum dado para exibir.
-  // Revalidações em segundo plano (troca de aba, dados antigos sendo
-  // atualizados, troca de página/filtro exibindo os resultados anteriores)
-  // acontecem sem overlay — antes, qualquer revalidação cobria a tela inteira.
-  const initialFetching = useIsFetching({
-    predicate: (query) => {
-      if (query.state.data !== undefined) return false;
-      const family = query.queryKey[0];
-      // Lista paginada/filtrada que já tem resultados de outra página/filtro
-      // em tela (placeholderData) não bloqueia.
-      return !queryClient
-        .getQueriesData({ queryKey: [family] })
-        .some(([, data]) => data !== undefined);
-    },
-  });
+  // Só bloqueia a tela durante a troca de rota e enquanto uma alteração
+  // (mutação) está sendo enviada. Consultas NÃO bloqueiam: cada tela mostra o
+  // próprio estado de carregamento, então a primeira visita a uma página ou a
+  // primeira abertura de um formulário continua utilizável.
   const mutating = useIsMutating();
   const { isNavigating } = useNavigation();
-  const busy = isNavigating || initialFetching + mutating > 0;
+  const busy = isNavigating || mutating > 0;
   const [show, setShow] = useState(false);
 
   useEffect(() => {

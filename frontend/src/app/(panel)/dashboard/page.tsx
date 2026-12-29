@@ -3,6 +3,7 @@
 import { useQuery } from '@tanstack/react-query';
 import { Receipt, Users, Stethoscope, Package, AlertCircle, TrendingUp, Building2 } from 'lucide-react';
 import api from '@/lib/api';
+import { QueryError } from '@/components/query-error';
 
 interface DashboardOverview {
   charges: {
@@ -74,15 +75,17 @@ export default function DashboardPage() {
     queryFn: () => api.get('/dashboard/overview').then((r) => r.data),
   });
 
-  const { data: doctorRevenue, isError: isDoctorRevenueError } = useQuery<RevenueItem[]>({
+  const doctorRevenueQuery = useQuery<RevenueItem[]>({
     queryKey: ['dashboard-revenue-doctor'],
     queryFn: () => api.get('/dashboard/revenue', { params: { type: 'DOCTOR' } }).then((r) => r.data),
   });
 
-  const { data: supplierRevenue, isError: isSupplierRevenueError } = useQuery<RevenueItem[]>({
+  const supplierRevenueQuery = useQuery<RevenueItem[]>({
     queryKey: ['dashboard-revenue-supplier'],
     queryFn: () => api.get('/dashboard/revenue', { params: { type: 'SUPPLIER' } }).then((r) => r.data),
   });
+  const doctorRevenue = doctorRevenueQuery.data;
+  const supplierRevenue = supplierRevenueQuery.data;
 
   if (isLoading) {
     return (
@@ -248,8 +251,14 @@ export default function DashboardPage() {
       <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
         <div key="per-doctor" className="bg-white rounded-xl shadow-sm p-6 border border-gray-100">
           <h2 className="text-lg font-semibold mb-4">Receita por Médico</h2>
-          {isDoctorRevenueError ? (
-            <p className="text-red-500 text-sm py-4 text-center">Erro ao carregar a receita por médico</p>
+          {doctorRevenueQuery.isLoading ? (
+            <p className="text-gray-400 text-sm py-4 text-center">Carregando...</p>
+          ) : doctorRevenueQuery.isError ? (
+            <QueryError
+              message="Erro ao carregar a receita por médico"
+              onRetry={() => void doctorRevenueQuery.refetch()}
+              retrying={doctorRevenueQuery.isFetching}
+            />
           ) : !doctorRevenue || doctorRevenue.length === 0 ? (
             <p className="text-gray-400 text-sm py-4 text-center">Nenhum dado disponível</p>
           ) : (
@@ -274,8 +283,14 @@ export default function DashboardPage() {
 
         <div key="per-supplier" className="bg-white rounded-xl shadow-sm p-6 border border-gray-100">
           <h2 className="text-lg font-semibold mb-4">Receita por Fornecedor</h2>
-          {isSupplierRevenueError ? (
-            <p className="text-red-500 text-sm py-4 text-center">Erro ao carregar a receita por fornecedor</p>
+          {supplierRevenueQuery.isLoading ? (
+            <p className="text-gray-400 text-sm py-4 text-center">Carregando...</p>
+          ) : supplierRevenueQuery.isError ? (
+            <QueryError
+              message="Erro ao carregar a receita por fornecedor"
+              onRetry={() => void supplierRevenueQuery.refetch()}
+              retrying={supplierRevenueQuery.isFetching}
+            />
           ) : !supplierRevenue || supplierRevenue.length === 0 ? (
             <p className="text-gray-400 text-sm py-4 text-center">Nenhum dado disponível</p>
           ) : (

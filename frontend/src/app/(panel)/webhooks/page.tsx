@@ -3,6 +3,7 @@
 import { useQuery } from '@tanstack/react-query';
 import { Webhook } from 'lucide-react';
 import api from '@/lib/api';
+import { QueryError } from '@/components/query-error';
 
 interface WebhookLog {
   id: string;
@@ -18,7 +19,7 @@ const statusColors: Record<string, string> = {
 };
 
 export default function WebhooksPage() {
-  const { data, isLoading } = useQuery<{ data: WebhookLog[]; total: number }>({
+  const { data, isLoading, isError, isFetching, refetch } = useQuery<{ data: WebhookLog[]; total: number }>({
     queryKey: ['webhooks-logs'],
     // a tela não exibe o payload bruto dos eventos
     queryFn: () => api.get('/webhooks/logs', { params: { fields: 'summary' } }).then((r) => r.data),
@@ -54,6 +55,16 @@ export default function WebhooksPage() {
             {isLoading ? (
               <tr>
                 <td colSpan={3} className="px-6 py-12 text-center text-gray-500">Carregando...</td>
+              </tr>
+            ) : isError ? (
+              <tr>
+                <td colSpan={3} className="px-6 py-6">
+                  <QueryError
+                    message="Não foi possível carregar os eventos de webhook."
+                    onRetry={() => void refetch()}
+                    retrying={isFetching}
+                  />
+                </td>
               </tr>
             ) : !data?.data || data.data.length === 0 ? (
               <tr>
