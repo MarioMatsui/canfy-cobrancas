@@ -24,6 +24,8 @@ function setup(options: { redis?: 'ready' | 'reconnecting'; add?: jest.Mock } = 
   const queue = {
     client: { status: options.redis ?? 'ready' },
     add: options.add ?? jest.fn().mockResolvedValue({ id: 'job' }),
+    // Sem job anterior com o mesmo id (o caso de job falho é coberto em webhook-redis.int-spec).
+    getJob: jest.fn().mockResolvedValue(null),
   };
   const inbox = new WebhookInboxService(
     prisma as unknown as PrismaService,

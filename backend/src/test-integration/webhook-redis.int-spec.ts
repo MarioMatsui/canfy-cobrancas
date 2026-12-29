@@ -70,6 +70,42 @@ describe('Webhook com Redis real', () => {
     await q.empty();
   });
 
+  it('job que falhou antes do claim (ex.: banco indisponível) não impede o reenfileiramento do evento', async () => {
+    const q = queue(REDIS_URL, 'webhooks-int-stranded-' + Date.now());
+    await waitReady(q);
+    const { webhooks, inbox } = services(q);
+    await webhooks.handleWebhook(payload('evt_stranded') as never, SECRET);
+    const log = await prisma.webhookLog.findFirstOrThrow({ where: { providerEventId: 'evt_stranded' } });
+    const jobId = `wh:${log.id}:0`;
+
+    // 1ª execução: falha antes de reivindicar o log (attempts continua 0 no banco).
+    let runs = 0;
+    const processed: string[] = [];
+    // Worker em conexão própria: as opções do cliente produtor não servem para consumir.
+    const worker = new Bull(q.name, REDIS_URL);
+    worker.on('error', () => undefined);
+    queues.push(worker);
+    void worker.process('process', async (job) => {
+      runs += 1;
+      if (runs === 1) throw new Error('DB_UNAVAILABLE');
+      processed.push(job.data.webhookLogId);
+    });
+    const until = async (check: () => Promise<boolean> | boolean) => {
+      for (let i = 0; i < 150; i++) {
+        if (await check()) return true;
+        await new Promise((resolve) => setTimeout(resolve, 20));
+      }
+      return false;
+    };
+    expect(await until(async () => Boolean(await (await q.getJob(jobId))?.isFailed()))).toBe(true);
+    expect((await prisma.webhookLog.findUniqueOrThrow({ where: { id: log.id } })).attempts).toBe(0);
+
+    // O relay reenfileira com o MESMO jobId (attempts não mudou): o evento precisa ser processado.
+    expect(await inbox.enqueue(log.id, 0)).toBe(true);
+    expect(await until(() => processed.includes(log.id))).toBe(true);
+    expect(runs).toBe(2);
+  });
+
   it('com Redis inacessível responde em menos de 1 s e mantém o evento no banco', async () => {
     const dead = queue(DEAD_REDIS_URL, 'webhooks-dead');
     const { webhooks, inbox } = services(dead);

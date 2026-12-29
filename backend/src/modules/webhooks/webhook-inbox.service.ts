@@ -100,17 +100,28 @@ export class WebhookInboxService {
     if (!this.redisReady()) return false;
     let timer: NodeJS.Timeout | undefined;
     try {
+      const jobId = 'wh:' + logId + ':' + attempts;
       await Promise.race([
-        this.queue.add(
-          'process',
-          { webhookLogId: logId },
-          {
-            jobId: 'wh:' + logId + ':' + attempts,
-            attempts: 1,
-            removeOnComplete: true,
-            removeOnFail: { age: 7 * 24 * 3600 },
-          },
-        ),
+        (async () => {
+          // Um job que falhou antes de reivindicar o log (ex.: banco indisponível no claim)
+          // não incrementa `attempts`; o jobId se repete e o Bull ignoraria o novo add
+          // enquanto o job falho existir (até 7 dias), deixando o evento parado. O banco é a
+          // fonte da verdade e o claim é atômico, então remover o job falho é seguro.
+          const previous = await this.queue.getJob(jobId);
+          if (previous && (await previous.isFailed())) {
+            await previous.remove();
+          }
+          await this.queue.add(
+            'process',
+            { webhookLogId: logId },
+            {
+              jobId,
+              attempts: 1,
+              removeOnComplete: true,
+              removeOnFail: { age: 7 * 24 * 3600 },
+            },
+          );
+        })(),
         new Promise((_, reject) => {
           timer = setTimeout(() => reject(new Error('ENQUEUE_TIMEOUT')), this.enqueueTimeoutMs);
         }),

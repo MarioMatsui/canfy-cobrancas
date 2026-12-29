@@ -36,7 +36,7 @@ afterEach(() => jest.restoreAllMocks());
 
 function makeInbox(env: Record<string, string> = {}) {
   const config = { get: (key: string, fallback?: string) => env[key] ?? fallback } as ConfigService;
-  const queue = { client: { status: 'ready' }, add: jest.fn().mockResolvedValue({}) };
+  const queue = { client: { status: 'ready' }, add: jest.fn().mockResolvedValue({}), getJob: jest.fn().mockResolvedValue(null) };
   return { inbox: new WebhookInboxService(prisma, config, queue as unknown as Queue), queue };
 }
 
