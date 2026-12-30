@@ -3,9 +3,10 @@
 import { keepPreviousData, useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import type { AxiosError } from 'axios';
 import { ClipboardCopy, Plus, Trash2, X } from 'lucide-react';
-import { memo, useCallback, useEffect, useMemo, useState } from 'react';
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import toast from 'react-hot-toast';
 import api from '@/lib/api';
+import { QueryError } from '@/components/query-error';
 import {
   computeChargePreview,
   parseShippingField,
@@ -295,6 +296,11 @@ export default function ChargesPage() {
     queryKey: ['settings-charge-form'],
     queryFn: () => api.get('/settings').then((response) => response.data),
   });
+  // Os percentuais e o frete padrão só são confiáveis depois que /settings
+  // respondeu com sucesso. Enquanto a consulta estiver pendente ou tiver
+  // falhado, os valores abaixo são apenas os padrões embutidos e a cobrança
+  // NÃO pode ser enviada (nenhum valor financeiro presumido sai do painel).
+  const settingsReady = settingsQuery.isSuccess;
 
   const doctors = useMemo(
     () => subaccounts.data?.data.filter((subaccount) => subaccount.type === 'DOCTOR') ?? [],
@@ -535,6 +541,13 @@ export default function ChargesPage() {
   });
 
   const submit = () => {
+    if (!settingsReady) {
+      toast.error(
+        'As configurações de repasse e frete não foram carregadas. Tente novamente antes de criar a cobrança.',
+      );
+      return;
+    }
+
     const cpf = customerCpfCnpj.replace(/\D/g, '');
 
     if (!customerName.trim() || (cpf.length !== 11 && cpf.length !== 14)) {
@@ -676,18 +689,43 @@ export default function ChargesPage() {
     });
   };
 
-  const cancel = useCallback(
-    async (id: string) => {
-      try {
-        await api.delete('/charges/' + id);
-        toast.success('Cobrança cancelada');
-        // atualiza a listagem e também dashboard/splits, que dependem do status
-        void invalidateFinancialData(queryClient);
-      } catch (error: unknown) {
-        toast.error(apiErrorMessage(error, 'Erro ao cancelar'));
-      }
+  const cancelMutation = useMutation({
+    mutationFn: (id: string) => api.delete('/charges/' + id),
+    // Sucesso só é exibido depois da confirmação do servidor.
+    onSuccess: () => {
+      toast.success('Cobrança cancelada');
+      // atualiza a listagem e também dashboard/splits, que dependem do status;
+      // a mutação só termina quando a listagem reflete o cancelamento
+      return invalidateFinancialData(queryClient);
     },
-    [queryClient],
+    onError: (error: unknown) => {
+      toast.error(apiErrorMessage(error, 'Erro ao cancelar'));
+    },
+  });
+  const { mutate: cancelCharge } = cancelMutation;
+  // Trava síncrona: um segundo clique antes do re-render não dispara outro cancelamento.
+  const cancellingRef = useRef(false);
+  const cancellingId = cancelMutation.isPending ? (cancelMutation.variables ?? null) : null;
+
+  const cancel = useCallback(
+    (charge: Charge) => {
+      if (cancellingRef.current) return;
+      const confirmed = window.confirm(
+        'Cancelar a cobrança de "' +
+          charge.customerName +
+          '" no valor de ' +
+          money(charge.totalAmount ?? charge.value) +
+          '?\n\nO link de pagamento deixará de funcionar. Esta ação não pode ser desfeita.',
+      );
+      if (!confirmed) return;
+      cancellingRef.current = true;
+      cancelCharge(charge.id, {
+        onSettled: () => {
+          cancellingRef.current = false;
+        },
+      });
+    },
+    [cancelCharge],
   );
 
 
@@ -703,7 +741,9 @@ export default function ChargesPage() {
         <button
           onClick={() => {
             setShowForm((visible) => !visible);
-            if (!expiresAt) {
+            // Sem as configurações carregadas a validade fica em branco e o
+            // backend aplica o padrão configurado.
+            if (!expiresAt && settingsReady) {
               setExpiresAt(futureDate(setting('charge_link_expiration_days', 7)));
             }
           }}
@@ -743,6 +783,39 @@ export default function ChargesPage() {
               <X size={20} />
             </button>
           </div>
+
+          {settingsQuery.isError ? (
+            <QueryError
+              className="rounded-lg border border-red-200 bg-red-50"
+              message="Não foi possível carregar as configurações de repasse e frete. A criação de cobranças fica bloqueada para não enviar valores presumidos."
+              onRetry={() => void settingsQuery.refetch()}
+              retrying={settingsQuery.isFetching}
+            />
+          ) : (
+            !settingsReady && (
+              <p role="status" className="rounded-lg bg-gray-50 p-3 text-sm text-gray-500">
+                Carregando configurações de repasse e frete... O envio será liberado em seguida.
+              </p>
+            )
+          )}
+
+          {subaccounts.isError || productQuery.isError ? (
+            <QueryError
+              className="rounded-lg border border-red-200 bg-red-50"
+              message="Não foi possível carregar produtos, fornecedores ou médicos para o formulário."
+              onRetry={() => {
+                if (subaccounts.isError) void subaccounts.refetch();
+                if (productQuery.isError) void productQuery.refetch();
+              }}
+              retrying={subaccounts.isFetching || productQuery.isFetching}
+            />
+          ) : (
+            (subaccounts.isLoading || productQuery.isLoading) && (
+              <p role="status" className="rounded-lg bg-gray-50 p-3 text-sm text-gray-500">
+                Carregando produtos, fornecedores e médicos...
+              </p>
+            )
+          )}
 
           <div className="inline-flex border rounded-lg overflow-hidden">
             <button
@@ -1248,14 +1321,21 @@ export default function ChargesPage() {
             </div>
           </section>
 
-          <div className="flex justify-end gap-3">
+          <div className="flex items-center justify-end gap-3">
+            {!settingsReady && (
+              <span className="text-sm text-red-600">
+                {settingsQuery.isError
+                  ? 'Envio bloqueado: configurações de repasse e frete não carregadas.'
+                  : 'Aguardando configurações de repasse e frete...'}
+              </span>
+            )}
             <button onClick={reset} className="px-4 py-2">
               Cancelar
             </button>
             <button
               onClick={submit}
-              disabled={create.isPending}
-              className="bg-blue-600 text-white rounded-lg px-6 py-2 disabled:opacity-50"
+              disabled={create.isPending || !settingsReady}
+              className="bg-blue-600 text-white rounded-lg px-6 py-2 disabled:opacity-50 disabled:cursor-not-allowed"
             >
               {create.isPending ? 'Criando...' : 'Criar pedido e link'}
             </button>
@@ -1294,10 +1374,14 @@ export default function ChargesPage() {
       <ChargesTable
         data={charges.data}
         isLoading={charges.isLoading}
+        isError={charges.isError}
+        isFetching={charges.isFetching}
+        onRetry={charges.refetch}
         page={page}
         onPageChange={setPage}
         onCopy={copy}
         onCancel={cancel}
+        cancellingId={cancellingId}
       />
     </div>
   );
@@ -1306,10 +1390,15 @@ export default function ChargesPage() {
 type ChargesTableProps = {
   data: PageResponse | undefined;
   isLoading: boolean;
+  isError: boolean;
+  isFetching: boolean;
+  onRetry: () => void;
   page: number;
   onPageChange: (page: number) => void;
   onCopy: (value: string) => void;
-  onCancel: (id: string) => void;
+  onCancel: (charge: Charge) => void;
+  /** Cobrança com cancelamento em andamento (null = nenhuma). */
+  cancellingId: string | null;
 };
 
 /**
@@ -1319,10 +1408,14 @@ type ChargesTableProps = {
 const ChargesTable = memo(function ChargesTable({
   data,
   isLoading,
+  isError,
+  isFetching,
+  onRetry,
   page,
   onPageChange,
   onCopy,
   onCancel,
+  cancellingId,
 }: ChargesTableProps) {
   return (
     <>
@@ -1354,6 +1447,16 @@ const ChargesTable = memo(function ChargesTable({
                 <tr>
                   <td colSpan={8} className="text-center py-8">
                     Carregando...
+                  </td>
+                </tr>
+              ) : isError ? (
+                <tr>
+                  <td colSpan={8}>
+                    <QueryError
+                      message="Não foi possível carregar as cobranças."
+                      onRetry={onRetry}
+                      retrying={isFetching}
+                    />
                   </td>
                 </tr>
               ) : data?.data.length === 0 ? (
@@ -1480,10 +1583,11 @@ const ChargesTable = memo(function ChargesTable({
                           )}
                           {canCancel && (
                             <button
-                              onClick={() => onCancel(charge.id)}
-                              className="text-red-500"
+                              onClick={() => onCancel(charge)}
+                              disabled={cancellingId !== null}
+                              className="text-red-500 disabled:opacity-50 disabled:cursor-not-allowed"
                             >
-                              Cancelar
+                              {cancellingId === charge.id ? 'Cancelando...' : 'Cancelar'}
                             </button>
                           )}
                         </div>

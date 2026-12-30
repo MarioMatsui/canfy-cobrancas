@@ -243,7 +243,7 @@ describe('Canfy — checkout e webhooks (Asaas falso)', () => {
     await checkout(asaas).startPayment(created.publicToken!, { method: 'PIX' });
 
     const config = { get: (_key: string, fallback?: string) => fallback } as ConfigService;
-    const queue = { client: { status: 'ready' }, add: jest.fn().mockResolvedValue({}) };
+    const queue = { client: { status: 'ready' }, add: jest.fn().mockResolvedValue({}), getJob: jest.fn().mockResolvedValue(null) };
     const processor = new WebhooksProcessor(
       prisma,
       asaas.asService(),

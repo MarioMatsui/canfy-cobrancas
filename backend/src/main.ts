@@ -5,6 +5,7 @@ import { SwaggerModule, DocumentBuilder } from '@nestjs/swagger';
 import helmet from 'helmet';
 import { config } from 'dotenv';
 import { AppModule } from './app.module';
+import { requestTelemetry } from './common/http/request-telemetry';
 import { resolveTrustProxy } from './common/http/trust-proxy';
 
 config(); // Load .env before anything else
@@ -30,6 +31,8 @@ async function bootstrap() {
 
   app.set('trust proxy', resolveTrustProxy(process.env.TRUST_PROXY));
 
+  // Correlação (X-Request-Id), Server-Timing da API de integração e aviso de requisição lenta.
+  app.use(requestTelemetry());
   app.use(helmet());
   app.setGlobalPrefix('api');
 

@@ -4,7 +4,7 @@ import {
   NotFoundException,
   UnauthorizedException,
 } from '@nestjs/common';
-import { IntegrationApiKey } from '@prisma/client';
+import { IntegrationApiKey, Prisma } from '@prisma/client';
 import * as crypto from 'crypto';
 import { PrismaService } from '../../common/prisma/prisma.service';
 import { CreateIntegrationDto } from './integrations.dto';
@@ -20,6 +20,14 @@ export interface AuthenticatedIntegration {
   name: string;
   scopes: IntegrationScope[];
   doctorOrganizationId: string | null;
+}
+
+interface AuthenticatedKeyRow {
+  id: string;
+  name: string;
+  scopes: string[];
+  doctorOrganizationId: string | null;
+  keyHash: string;
 }
 
 @Injectable()
@@ -151,39 +159,42 @@ export class IntegrationsService {
     };
   }
 
+  /**
+   * Valida a credencial e registra o uso em UMA única instrução SQL.
+   *
+   * O `UPDATE ... WHERE ... RETURNING` só encontra a linha quando prefixo, hash,
+   * status e revogação conferem no instante em que a linha é bloqueada. Uma
+   * revogação ou rotação concorrente que confirme antes faz o PostgreSQL
+   * reavaliar o WHERE e devolver zero linhas (401); não existe janela entre
+   * "validar" e "registrar o uso", que antes era fechada por um segundo comando.
+   * Escopos e organização devolvidos são os gravados nessa mesma linha.
+   *
+   * Antes: SELECT + BEGIN + UPDATE + COMMIT (4 idas ao banco por requisição).
+   */
   async authenticate(rawKey: string): Promise<AuthenticatedIntegration> {
     const keyPrefix = this.extractKeyPrefix(rawKey);
     if (!keyPrefix) throw this.invalidCredential();
 
-    const integration = await this.prisma.integrationApiKey.findUnique({
-      where: { keyPrefix },
-    });
-
-    if (!integration || integration.status !== 'ACTIVE' || integration.revokedAt) {
-      throw this.invalidCredential();
-    }
-
     const presentedHash = this.hashKey(rawKey);
+    const rows = await this.prisma.$queryRaw<AuthenticatedKeyRow[]>(Prisma.sql`
+      UPDATE "integration_api_keys"
+         SET "last_used_at" = NOW(), "updated_at" = NOW()
+       WHERE "key_prefix" = ${keyPrefix}
+         AND "key_hash" = ${presentedHash}
+         AND "status" = 'ACTIVE'::"IntegrationApiKeyStatus"
+         AND "revoked_at" IS NULL
+   RETURNING "id", "name", "scopes", "doctor_organization_id"::text AS "doctorOrganizationId",
+             "key_hash" AS "keyHash"
+    `);
+
+    const integration = rows.length === 1 ? rows[0] : undefined;
+    if (!integration) throw this.invalidCredential();
+
+    // Defesa em profundidade: a igualdade já foi exigida pelo banco; a comparação
+    // em tempo constante continua sendo a última palavra antes de aceitar a chave.
     const expected = Buffer.from(integration.keyHash, 'hex');
     const presented = Buffer.from(presentedHash, 'hex');
-
     if (expected.length !== presented.length || !crypto.timingSafeEqual(expected, presented)) {
-      throw this.invalidCredential();
-    }
-
-    const usedAt = new Date();
-    const touch = await this.prisma.integrationApiKey.updateMany({
-      where: {
-        id: integration.id,
-        keyHash: integration.keyHash,
-        status: 'ACTIVE',
-        revokedAt: null,
-      },
-      data: { lastUsedAt: usedAt },
-    });
-
-    // Fecha a janela de corrida entre validar e uma revogação/rotação concorrente.
-    if (touch.count !== 1) {
       throw this.invalidCredential();
     }
 

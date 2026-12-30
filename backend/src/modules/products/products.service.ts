@@ -34,9 +34,25 @@ const MAX_PRODUCT_PHYTOCANNABINOIDS = 30;
 const canonicalName = (value: string) => value.normalize('NFC').trim().replace(/\s+/gu, ' ');
 const normalizeName = (value: string) => canonicalName(value).toLowerCase();
 
-const PHYTOCANNABINOID_INCLUDE = {
-  include: { phytocannabinoid: { select: { id: true, name: true, fullName: true } } },
-} as const;
+interface PhytocannabinoidLinkRow {
+  productId: string;
+  source: string;
+  id: string;
+  name: string;
+  fullName: string | null;
+}
+
+interface CatalogOverviewRow {
+  visible: {
+    total: number; available: number; national: number; international: number;
+    withoutImage: number; withoutCoa: number; suppliers: number; recent: number;
+  };
+  overall: { pending: number; inactive: number };
+  brands: string[];
+  suppliers: Array<{ id: string; name: string }>;
+  phytocannabinoids: Array<{ id: string; name: string; fullName: string | null; count: number }>;
+  spectra: Array<{ spectrum: string | null; count: number }>;
+}
 
 const ELIGIBLE_SUPPLIER: Prisma.SubaccountWhereInput = {
   type: SubaccountType.SUPPLIER,
@@ -266,41 +282,82 @@ export class ProductsService {
     };
   }
 
+  /**
+   * Fornecedor e fitocanabinoides das linhas informadas, no mesmo formato que o
+   * `include` do Prisma devolvia. O `include` aninhado custava três consultas
+   * em sequência (fornecedores, associações, fitocanabinoides); aqui são duas em
+   * paralelo, o que importa quando cada ida ao banco tem latência de rede.
+   */
+  private async loadRelations(rows: Array<{ id: string; supplierSubaccountId: string | null }>) {
+    const productIds = rows.map(row => row.id);
+    const supplierIds = [...new Set(rows.flatMap(row => row.supplierSubaccountId ?? []))];
+    const [suppliers, links] = await Promise.all([
+      supplierIds.length
+        ? this.prisma.subaccount.findMany({ where: { id: { in: supplierIds } }, select: this.supplierSelect() })
+        : Promise.resolve([]),
+      productIds.length
+        ? this.prisma.$queryRaw<PhytocannabinoidLinkRow[]>(Prisma.sql`
+            SELECT pp."product_id" AS "productId", pp."source"::text AS "source",
+                   ph."id", ph."name", ph."full_name" AS "fullName"
+              FROM "product_phytocannabinoids" pp
+              JOIN "phytocannabinoids" ph ON ph."id" = pp."phytocannabinoid_id"
+             WHERE pp."product_id" IN (${Prisma.join(productIds)})
+          `)
+        : Promise.resolve([] as PhytocannabinoidLinkRow[]),
+    ]);
+    const supplierById = new Map(suppliers.map(supplier => [supplier.id, supplier]));
+    const linksByProduct = new Map<string, Array<{
+      source: ProductClassificationSource;
+      phytocannabinoid: { id: string; name: string; fullName: string | null };
+    }>>();
+    for (const link of links) {
+      const list = linksByProduct.get(link.productId) ?? [];
+      list.push({
+        source: link.source as ProductClassificationSource,
+        phytocannabinoid: { id: link.id, name: link.name, fullName: link.fullName },
+      });
+      linksByProduct.set(link.productId, list);
+    }
+    return { supplierById, linksByProduct };
+  }
+
+  private attachRelations<T extends { id: string; supplierSubaccountId: string | null }>(
+    row: T,
+    relations: Awaited<ReturnType<ProductsService['loadRelations']>>,
+  ) {
+    return {
+      ...row,
+      supplier: row.supplierSubaccountId ? relations.supplierById.get(row.supplierSubaccountId) ?? null : null,
+      phytocannabinoids: relations.linksByProduct.get(row.id) ?? [],
+    };
+  }
+
   async findAll(query: ListProductsDto) {
     const { page = 1, limit = 20 } = query;
     const skip = (page - 1) * limit;
     const where = this.listWhere(query);
-
     const direction = query.sortDirection === 'desc' ? 'desc' : 'asc';
-    const priceSort = query.sortBy === 'price';
-    const [data, total] = await Promise.all([
+
+    if (query.sortBy === 'price') return this.findAllByPrice(where, direction, page, limit, skip);
+
+    const [rows, total] = await Promise.all([
       this.prisma.product.findMany({
         where,
-        ...(priceSort ? {} : { skip, take: limit }),
+        skip,
+        take: limit,
         // `id` desempata valores iguais: sem ele o PostgreSQL não garante a mesma ordem entre duas
         // consultas, e um produto poderia repetir ou faltar entre páginas.
         orderBy: [
-          (priceSort ? { name: 'asc' } : { [query.sortBy || 'name']: direction }) as Prisma.ProductOrderByWithRelationInput,
+          { [query.sortBy || 'name']: direction } as Prisma.ProductOrderByWithRelationInput,
           { id: 'asc' },
         ],
-        include: { supplier: { select: this.supplierSelect() }, phytocannabinoids: PHYTOCANNABINOID_INCLUDE },
       }),
       this.prisma.product.count({ where }),
     ]);
-    const quote = await this.quoteForProducts(data);
-    // Cross-currency price comparison is performed before pagination.
-    const sorted = priceSort ? [...data].sort((a,b) => {
-      const price = (p: typeof a): Prisma.Decimal | null => p.priceCurrency === ProductPriceCurrency.BRL
-        ? p.defaultPrice : quote ? p.defaultPrice.mul(quote.rate) : null;
-      const x = price(a), y = price(b);
-      if (!x || !y) return !x && !y ? a.id.localeCompare(b.id) : x ? -1 : 1;
-      const comparison = x.comparedTo(y);
-      return comparison === 0 ? a.id.localeCompare(b.id) : direction === 'desc' ? -comparison : comparison;
-    }) : data;
-    const pageRows = priceSort ? sorted.slice(skip, skip+limit) : sorted;
+    const [relations, quote] = await Promise.all([this.loadRelations(rows), this.quoteForProducts(rows)]);
 
     return {
-      data: pageRows.map((product) => this.decorate(product, quote)),
+      data: rows.map((product) => this.decorate(this.attachRelations(product, relations), quote)),
       total,
       page,
       limit,
@@ -308,55 +365,163 @@ export class ProductsService {
     };
   }
 
-  async catalogSummary(eligibleOnly = false) {
-    const eligible = this.eligibleWhere();
-    const visible: Prisma.ProductWhereInput = eligibleOnly ? {active:true, AND:[eligible]} : {};
-    const [total, available, national, international, pending, inactive, withoutImage, withoutCoa, suppliers, recent] = await Promise.all([
-      this.prisma.product.count({where:visible}),
-      this.prisma.product.count({where:{AND:[visible,{active:true},eligible]}}),
-      this.prisma.product.count({where:{AND:[visible,{supplier:{is:{fulfillmentType:FulfillmentType.NATIONAL}}}]}}),
-      this.prisma.product.count({where:{AND:[visible,{supplier:{is:{fulfillmentType:FulfillmentType.INTERNATIONAL}}}]}}),
-      eligibleOnly ? Promise.resolve(0) : this.prisma.product.count({where:{active:true,NOT:eligible}}),
-      eligibleOnly ? Promise.resolve(0) : this.prisma.product.count({where:{active:false}}),
-      this.prisma.product.count({where:{AND:[visible,{imageUrl:null}]}}),
-      this.prisma.product.count({where:{AND:[visible,{coaUrl:null}]}}),
-      this.prisma.product.groupBy({by:['supplierSubaccountId'],where:{AND:[visible,{supplierSubaccountId:{not:null}}]}}),
-      this.prisma.product.count({where:{AND:[visible,{createdAt:{gte:new Date(Date.now()-30*86400000)}}]}}),
+  /**
+   * Ordenação por preço entre moedas (BRL e USD convertido pela cotação de exibição).
+   *
+   * A comparação continua em memória, com Decimal e o mesmo desempate por `id`, mas sobre uma
+   * projeção mínima (id, preço, moeda) de TODO o conjunto filtrado; os dados completos e as
+   * relações são carregados só para a página pedida. Antes, todos os produtos filtrados vinham
+   * completos, com fornecedor e fitocanabinoides, a cada página.
+   */
+  private async findAllByPrice(
+    where: Prisma.ProductWhereInput,
+    direction: 'asc' | 'desc',
+    page: number,
+    limit: number,
+    skip: number,
+  ) {
+    const candidates = await this.prisma.product.findMany({
+      where,
+      select: { id: true, defaultPrice: true, priceCurrency: true, supplierSubaccountId: true },
+    });
+    const quote = await this.quoteForProducts(candidates);
+    // Cross-currency price comparison is performed before pagination.
+    const price = (p: (typeof candidates)[number]): Prisma.Decimal | null =>
+      p.priceCurrency === ProductPriceCurrency.BRL ? p.defaultPrice : quote ? p.defaultPrice.mul(quote.rate) : null;
+    const sorted = [...candidates].sort((a, b) => {
+      const x = price(a), y = price(b);
+      if (!x || !y) return !x && !y ? a.id.localeCompare(b.id) : x ? -1 : 1;
+      const comparison = x.comparedTo(y);
+      return comparison === 0 ? a.id.localeCompare(b.id) : direction === 'desc' ? -comparison : comparison;
+    });
+    const pageCandidates = sorted.slice(skip, skip + limit);
+    const pageIds = pageCandidates.map(candidate => candidate.id);
+
+    const [rows, relations] = await Promise.all([
+      pageIds.length ? this.prisma.product.findMany({ where: { id: { in: pageIds } } }) : Promise.resolve([]),
+      this.loadRelations(pageCandidates),
     ]);
-    return {total,available,national,international,pending,inactive,withoutImage,withoutCoa,suppliers:suppliers.length,recent};
+    const rowById = new Map(rows.map(row => [row.id, row]));
+
+    return {
+      // Produto excluído entre as duas leituras simplesmente não aparece nesta página.
+      data: pageIds.flatMap((id) => {
+        const row = rowById.get(id);
+        return row ? [this.decorate(this.attachRelations(row, relations), quote)] : [];
+      }),
+      total: candidates.length,
+      page,
+      limit,
+      totalPages: Math.ceil(candidates.length / limit),
+    };
+  }
+
+  /**
+   * Indicadores (`summary`) e opções de filtro (`facets`) do catálogo em UMA instrução SQL.
+   *
+   * Os dois dependem apenas de `eligibleOnly` (nunca de busca, filtros, página ou ordenação).
+   * Eram 14 operações Prisma (~17 instruções) disparadas em paralelo a cada requisição do
+   * catálogo; agora é uma única leitura, portanto um único snapshot: os números do resumo e
+   * as opções de filtro são sempre coerentes entre si.
+   *
+   * A regra de elegibilidade é a mesma de `eligibleWhere()`; a paridade com a implementação
+   * anterior é verificada em catalog-overview-parity.int-spec.ts.
+   */
+  async catalogOverview(eligibleOnly = false) {
+    const recentSince = new Date(Date.now() - 30 * 86400000);
+    const scope = eligibleOnly ? Prisma.sql`WHERE "active" AND "eligible"` : Prisma.empty;
+    const [row] = await this.prisma.$queryRaw<CatalogOverviewRow[]>(Prisma.sql`
+      WITH base AS (
+        SELECT p."id", p."active", p."brand", p."spectrum"::text AS "spectrum",
+               p."supplier_subaccount_id",
+               (p."image_url" IS NULL) AS "no_image",
+               (p."coa_url" IS NULL) AS "no_coa",
+               (p."created_at" >= ${recentSince}::timestamptz) AS "recent",
+               s."name" AS "supplier_name",
+               s."fulfillment_type"::text AS "supplier_fulfillment",
+               COALESCE(
+                 p."product_type" IS NOT NULL
+                 AND s."id" IS NOT NULL
+                 AND s."type" = 'SUPPLIER'
+                 AND s."active"
+                 AND s."deleted_at" IS NULL
+                 AND s."wallet_id" IS NOT NULL
+                 AND s."fulfillment_type" IS NOT NULL
+                 AND (
+                   (p."price_currency" = 'BRL' AND s."fulfillment_type" = 'NATIONAL')
+                   OR (p."price_currency" = 'USD' AND s."fulfillment_type" = 'INTERNATIONAL')
+                 ),
+                 false
+               ) AS "eligible"
+          FROM "products" p
+          LEFT JOIN "subaccounts" s ON s."id" = p."supplier_subaccount_id"
+      ),
+      visible AS (SELECT * FROM base ${scope})
+      SELECT
+        (SELECT json_build_object(
+            'total', COUNT(*),
+            'available', COUNT(*) FILTER (WHERE "active" AND "eligible"),
+            'national', COUNT(*) FILTER (WHERE "supplier_fulfillment" = 'NATIONAL'),
+            'international', COUNT(*) FILTER (WHERE "supplier_fulfillment" = 'INTERNATIONAL'),
+            'withoutImage', COUNT(*) FILTER (WHERE "no_image"),
+            'withoutCoa', COUNT(*) FILTER (WHERE "no_coa"),
+            'suppliers', COUNT(DISTINCT "supplier_subaccount_id"),
+            'recent', COUNT(*) FILTER (WHERE "recent")
+          ) FROM visible) AS "visible",
+        (SELECT json_build_object(
+            'pending', COUNT(*) FILTER (WHERE "active" AND NOT "eligible"),
+            'inactive', COUNT(*) FILTER (WHERE NOT "active")
+          ) FROM base) AS "overall",
+        (SELECT COALESCE(json_agg(b."brand"), '[]'::json)
+           FROM (SELECT DISTINCT "brand" FROM visible WHERE "brand" IS NOT NULL) b) AS "brands",
+        (SELECT COALESCE(json_agg(json_build_object('id', x."id", 'name', x."name")), '[]'::json)
+           FROM (SELECT DISTINCT "supplier_subaccount_id" AS "id", "supplier_name" AS "name"
+                   FROM visible WHERE "supplier_subaccount_id" IS NOT NULL) x) AS "suppliers",
+        (SELECT COALESCE(json_agg(json_build_object(
+                  'id', ph."id", 'name', ph."name", 'fullName', ph."full_name", 'count', c."n"
+                ) ORDER BY ph."name", ph."id"), '[]'::json)
+           FROM (SELECT pp."phytocannabinoid_id", COUNT(*)::int AS "n"
+                   FROM "product_phytocannabinoids" pp
+                   JOIN visible v ON v."id" = pp."product_id"
+                  GROUP BY pp."phytocannabinoid_id") c
+           JOIN "phytocannabinoids" ph ON ph."id" = c."phytocannabinoid_id") AS "phytocannabinoids",
+        (SELECT COALESCE(json_agg(json_build_object('spectrum', g."spectrum", 'count', g."n")), '[]'::json)
+           FROM (SELECT "spectrum", COUNT(*)::int AS "n" FROM visible GROUP BY "spectrum") g) AS "spectra"
+    `);
+
+    const spectrumCount = new Map(row.spectra.map(item => [item.spectrum ?? ProductSpectrumFilterDto.UNKNOWN, item.count]));
+    return {
+      summary: {
+        total: row.visible.total,
+        available: row.visible.available,
+        national: row.visible.national,
+        international: row.visible.international,
+        // Fora do conjunto visível de um perfil restrito não há pendentes nem inativos a contar.
+        pending: eligibleOnly ? 0 : row.overall.pending,
+        inactive: eligibleOnly ? 0 : row.overall.inactive,
+        withoutImage: row.visible.withoutImage,
+        withoutCoa: row.visible.withoutCoa,
+        suppliers: row.visible.suppliers,
+        recent: row.visible.recent,
+      },
+      facets: {
+        brands: [...row.brands].sort((a, b) => a.localeCompare(b, 'pt-BR')),
+        suppliers: [...row.suppliers].sort((a, b) => a.name.localeCompare(b.name, 'pt-BR')),
+        // Somente fitocanabinoides associados a pelo menos um produto do conjunto visível.
+        phytocannabinoids: [...row.phytocannabinoids].sort((a, b) => a.name.localeCompare(b.name, 'pt-BR')),
+        // Sempre as quatro opções, na ordem de exibição; `count` é do conjunto visível (sem outros filtros).
+        spectra: Object.values(ProductSpectrumFilterDto)
+          .map(value => ({ value, count: spectrumCount.get(value) ?? 0 })),
+      },
+    };
+  }
+
+  async catalogSummary(eligibleOnly = false) {
+    return (await this.catalogOverview(eligibleOnly)).summary;
   }
 
   async catalogFacets(eligibleOnly = false) {
-    const where: Prisma.ProductWhereInput = eligibleOnly ? {active:true,AND:[this.eligibleWhere()]} : {};
-    const [brands, suppliers, phytocannabinoids, spectra] = await Promise.all([
-      this.prisma.product.findMany({
-        where:{AND:[where,{brand:{not:null}}]},distinct:['brand'],select:{brand:true},
-      }),
-      this.prisma.product.findMany({
-        where:{AND:[where,{supplierSubaccountId:{not:null}}]},
-        distinct:['supplierSubaccountId'],
-        select:{supplier:{select:{id:true,name:true}}},
-      }),
-      // Somente fitocanabinoides associados a pelo menos um produto do conjunto visível.
-      this.prisma.phytocannabinoid.findMany({
-        where:{products:{some:{product:where}}},
-        select:{id:true,name:true,fullName:true,_count:{select:{products:{where:{product:where}}}}},
-        orderBy:{name:'asc'},
-      }),
-      this.prisma.product.groupBy({by:['spectrum'],where,_count:{_all:true}}),
-    ]);
-    const spectrumCount = new Map(spectra.map(row => [row.spectrum ?? ProductSpectrumFilterDto.UNKNOWN, row._count._all]));
-    return {
-      brands:brands.map(p=>p.brand).filter((v):v is string=>Boolean(v)).sort((a,b)=>a.localeCompare(b,'pt-BR')),
-      suppliers:suppliers.flatMap(p=>p.supplier ? [{id:p.supplier.id,name:p.supplier.name}] : [])
-        .sort((a,b)=>a.name.localeCompare(b.name,'pt-BR')),
-      phytocannabinoids:phytocannabinoids
-        .map(item=>({id:item.id,name:item.name,fullName:item.fullName,count:item._count.products}))
-        .sort((a,b)=>a.name.localeCompare(b.name,'pt-BR')),
-      // Sempre as quatro opções, na ordem de exibição; `count` é do conjunto visível (sem outros filtros).
-      spectra:Object.values(ProductSpectrumFilterDto)
-        .map(value=>({value,count:spectrumCount.get(value) ?? 0})),
-    };
+    return (await this.catalogOverview(eligibleOnly)).facets;
   }
 
   async listPhytocannabinoids(search?: string) {
@@ -564,12 +729,10 @@ export class ProductsService {
   }
 
   async findOne(id: string) {
-    const product = await this.prisma.product.findUnique({
-      where: { id },
-      include: { supplier: { select: this.supplierSelect() }, phytocannabinoids: PHYTOCANNABINOID_INCLUDE },
-    });
-    if (!product) throw new NotFoundException('Produto não encontrado');
-    const quote = await this.quoteForProducts([product]);
+    const row = await this.prisma.product.findUnique({ where: { id } });
+    if (!row) throw new NotFoundException('Produto não encontrado');
+    const [relations, quote] = await Promise.all([this.loadRelations([row]), this.quoteForProducts([row])]);
+    const product = this.attachRelations(row, relations);
     const detection = classifySpectrum(product);
     return {
       ...this.decorate(product, quote),

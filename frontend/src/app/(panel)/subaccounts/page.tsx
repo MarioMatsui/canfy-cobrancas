@@ -7,6 +7,7 @@ import DoctorsProfessionalSection from './DoctorsProfessionalSection';
 import Link from 'next/link';
 import toast from 'react-hot-toast';
 import api from '@/lib/api';
+import { QueryError } from '@/components/query-error';
 import { invalidateSubaccountData } from '@/lib/query-keys';
 import { useDebouncedValue } from '@/lib/use-debounced-value';
 
@@ -129,7 +130,7 @@ export default function SubaccountsPage() {
 
   const docType = getDocumentType(formCpfCnpj);
 
-  const { data, isLoading } = useQuery<PaginatedResponse>({
+  const { data, isLoading, isError, isFetching, refetch } = useQuery<PaginatedResponse>({
     queryKey: ['subaccounts', page, debouncedSearch, typeFilter],
     enabled:typeFilter!=='DOCTOR',
     queryFn: () =>
@@ -137,7 +138,13 @@ export default function SubaccountsPage() {
     placeholderData: keepPreviousData,
   });
 
-  const { data: history, isLoading: historyLoading } = useQuery<FinancialHistory>({
+  const {
+    data: history,
+    isLoading: historyLoading,
+    isError: historyError,
+    isFetching: historyFetching,
+    refetch: refetchHistory,
+  } = useQuery<FinancialHistory>({
     queryKey: ['subaccount-history', historyId],
     queryFn: () => api.get(`/subaccounts/${historyId}/financial-history`).then((r) => r.data),
     enabled: !!historyId,
@@ -364,13 +371,28 @@ export default function SubaccountsPage() {
     });
   };
 
+  // Subcontas com ativação/desativação em andamento. O ref é a trava síncrona
+  // contra clique duplo; o estado desabilita o botão daquele item.
+  const togglingRef = useRef(new Set<string>());
+  const [togglingIds, setTogglingIds] = useState<string[]>([]);
+
   const toggleActive = async (id: string) => {
+    if (togglingRef.current.has(id)) return;
+    togglingRef.current.add(id);
+    setTogglingIds((ids) => [...ids, id]);
     try {
-      await api.patch(`/subaccounts/${id}/toggle`);
+      try {
+        await api.patch(`/subaccounts/${id}/toggle`);
+      } catch {
+        toast.error('Erro ao atualizar status');
+        return;
+      }
       toast.success('Status atualizado');
-      void invalidateSubaccountData(queryClient);
-    } catch {
-      toast.error('Erro ao atualizar status');
+      // mantém o botão desabilitado até a listagem refletir o novo status
+      await invalidateSubaccountData(queryClient);
+    } finally {
+      togglingRef.current.delete(id);
+      setTogglingIds((ids) => ids.filter((current) => current !== id));
     }
   };
 
@@ -677,6 +699,16 @@ export default function SubaccountsPage() {
                   Carregando...
                 </td>
               </tr>
+            ) : isError ? (
+              <tr>
+                <td colSpan={8} className="px-6 py-6">
+                  <QueryError
+                    message="Não foi possível carregar as subcontas."
+                    onRetry={() => void refetch()}
+                    retrying={isFetching}
+                  />
+                </td>
+              </tr>
             ) : data?.data.length === 0 ? (
               <tr>
                 <td colSpan={8} className="px-6 py-12 text-center text-gray-500">
@@ -740,7 +772,8 @@ export default function SubaccountsPage() {
                         </button>
                         <button
                           onClick={() => toggleActive(sub.id)}
-                          className="text-gray-400 hover:text-blue-600 transition-colors"
+                          disabled={togglingIds.includes(sub.id)}
+                          className="text-gray-400 hover:text-blue-600 transition-colors disabled:opacity-50 disabled:cursor-not-allowed"
                           title={sub.active ? 'Desativar' : 'Ativar'}
                         >
                           {sub.active ? <ToggleRight size={24} /> : <ToggleLeft size={24} />}
@@ -947,6 +980,12 @@ export default function SubaccountsPage() {
             <div className="p-6 overflow-y-auto max-h-[60vh]">
               {historyLoading ? (
                 <p className="text-center text-gray-500 py-8">Carregando...</p>
+              ) : historyError ? (
+                <QueryError
+                  message="Não foi possível carregar o histórico financeiro."
+                  onRetry={() => void refetchHistory()}
+                  retrying={historyFetching}
+                />
               ) : history ? (
                 <div className="space-y-6">
                   <div className="grid grid-cols-2 gap-4">

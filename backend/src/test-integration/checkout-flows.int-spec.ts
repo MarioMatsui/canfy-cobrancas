@@ -41,7 +41,7 @@ function checkout(asaas: FakeAsaas) {
 
 function processor(asaas: FakeAsaas) {
   const config = { get: (_key: string, fallback?: string) => fallback } as ConfigService;
-  const queue = { client: { status: 'ready' }, add: jest.fn().mockResolvedValue({}) };
+  const queue = { client: { status: 'ready' }, add: jest.fn().mockResolvedValue({}), getJob: jest.fn().mockResolvedValue(null) };
   const inbox = new WebhookInboxService(prisma, config, queue as unknown as Queue);
   return new WebhooksProcessor(prisma, asaas.asService(), inbox);
 }

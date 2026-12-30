@@ -43,9 +43,15 @@ export class WebhooksController {
     // logs não o exibe). Sem o parâmetro, a resposta completa é mantida.
     @Query('fields') fields?: string,
   ) {
+    // Valores ausentes, não numéricos ou fora da faixa voltam ao padrão/limite: antes, um
+    // `page=abc` virava NaN (erro 500) e `limit` não tinha teto (payloads JSON completos).
+    const bounded = (raw: string | undefined, fallback: number, max: number) => {
+      const value = raw && /^\d{1,9}$/.test(raw) ? parseInt(raw, 10) : fallback;
+      return Math.min(Math.max(value, 1), max);
+    };
     return this.webhooksService.getLogs(
-      page ? parseInt(page, 10) : 1,
-      limit ? parseInt(limit, 10) : 50,
+      bounded(page, 1, 1_000_000),
+      bounded(limit, 50, 200),
       fields === 'summary',
     );
   }

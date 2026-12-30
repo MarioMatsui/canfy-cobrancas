@@ -13,6 +13,10 @@ import { ProductsService } from '../products.service';
 describe('ProductsService', () => {
   let service: ProductsService;
   let prisma: any;
+  // O serviço carrega fornecedor e fitocanabinoides em consultas próprias (não mais via
+  // `include`). As fixtures registram aqui o que o banco devolveria nessas consultas.
+  let suppliersById: Map<string, any>;
+  let linksByProductId: Map<string, any[]>;
 
   const supplier = (overrides: Record<string, unknown> = {}) => ({
     id: '11111111-1111-4111-8111-111111111111',
@@ -25,7 +29,23 @@ describe('ProductsService', () => {
     ...overrides,
   });
 
-  const product = (overrides: Record<string, unknown> = {}) => ({
+  const product = (overrides: Record<string, unknown> = {}) => {
+    const row = productRow(overrides) as any;
+    if (row.supplier) suppliersById.set(row.supplier.id, row.supplier);
+    linksByProductId.set(
+      row.id,
+      (row.phytocannabinoids ?? []).map((link: any) => ({
+        productId: row.id,
+        source: link.source ?? 'MANUAL',
+        id: link.phytocannabinoid.id,
+        name: link.phytocannabinoid.name,
+        fullName: link.phytocannabinoid.fullName,
+      })),
+    );
+    return row;
+  };
+
+  const productRow = (overrides: Record<string, unknown> = {}) => ({
     id: '22222222-2222-4222-8222-222222222222',
     name: 'Óleo CBD',
     sku: 'CBD-01',
@@ -49,6 +69,8 @@ describe('ProductsService', () => {
   });
 
   beforeEach(() => {
+    suppliersById = new Map();
+    linksByProductId = new Map();
     prisma = {
       product: {
         findMany: jest.fn(),
@@ -61,6 +83,8 @@ describe('ProductsService', () => {
       },
       subaccount: {
         findFirst: jest.fn(),
+        findMany: jest.fn(async ({ where }: any) =>
+          (where.id.in as string[]).flatMap(id => suppliersById.get(id) ?? [])),
       },
       phytocannabinoid: {
         findMany: jest.fn().mockResolvedValue([]),
@@ -78,7 +102,12 @@ describe('ProductsService', () => {
         createMany: jest.fn(),
       },
       // Bloqueio da linha do produto (SELECT ... FOR UPDATE) no início de cada salvamento.
-      $queryRaw: jest.fn().mockResolvedValue([{ id: 'product-1' }]),
+      // A outra consulta crua é a leitura das associações de fitocanabinoides (Prisma.sql).
+      $queryRaw: jest.fn(async (query: any) => {
+        if (Array.isArray(query)) return [{ id: 'product-1' }];
+        expect(query.sql).toContain('FROM "product_phytocannabinoids"');
+        return (query.values as string[]).flatMap(id => linksByProductId.get(id) ?? []);
+      }),
       $transaction: jest.fn((fn: (tx: any) => Promise<any>) => fn(prisma)),
     };
     service = new ProductsService(

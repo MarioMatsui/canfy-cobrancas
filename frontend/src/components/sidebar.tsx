@@ -2,6 +2,7 @@
 
 import Image from 'next/image';
 import { usePathname } from 'next/navigation';
+import { useQueryClient } from '@tanstack/react-query';
 import {
   LayoutDashboard,
   Users,
@@ -30,12 +31,15 @@ const allMenuItems = [
 export function Sidebar() {
   const pathname = usePathname();
   const { user } = useAuth();
+  const queryClient = useQueryClient();
   const role = user?.role || 'ATTENDANT';
 
   const menuItems = allMenuItems.filter((item) => item.roles.includes(role));
 
   const handleLogout = () => {
     localStorage.removeItem('token');
+    // Descarta os dados em cache deste usuário antes de sair.
+    queryClient.clear();
     window.location.href = '/login';
   };
 

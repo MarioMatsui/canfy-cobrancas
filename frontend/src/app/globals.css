@@ -7,12 +7,9 @@
   --foreground: #171717;
 }
 
-@media (prefers-color-scheme: dark) {
-  :root {
-    --background: #0a0a0a;
-    --foreground: #ededed;
-  }
-}
+/* O painel só tem tema claro. Não redefinir --background/--foreground em
+   prefers-color-scheme: dark: o texto herdado ficava quase branco sobre os
+   cartões e campos brancos. */
 
 body {
   color: var(--foreground);

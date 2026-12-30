@@ -3,6 +3,7 @@
 import { useQuery } from '@tanstack/react-query';
 import { GitBranch, Stethoscope, Package } from 'lucide-react';
 import api from '@/lib/api';
+import { QueryError } from '@/components/query-error';
 
 interface SplitHistory {
   id: string;
@@ -24,15 +25,16 @@ interface RevenueItem {
 }
 
 export default function SplitsPage() {
-  const { data: history, isLoading } = useQuery<SplitHistory[]>({
+  const { data: history, isLoading, isError, isFetching, refetch } = useQuery<SplitHistory[]>({
     queryKey: ['split-history'],
     queryFn: () => api.get('/splits/history').then((r) => r.data),
   });
 
-  const { data: revenue } = useQuery<RevenueItem[]>({
+  const revenueQuery = useQuery<RevenueItem[]>({
     queryKey: ['split-revenue'],
     queryFn: () => api.get('/splits/revenue').then((r) => r.data),
   });
+  const revenue = revenueQuery.data;
 
   const formatCurrency = (v: number) =>
     new Intl.NumberFormat('pt-BR', { style: 'currency', currency: 'BRL' }).format(v);
@@ -45,7 +47,17 @@ export default function SplitsPage() {
       </div>
 
       {/* Receita por subconta */}
-      {revenue && revenue.length > 0 && (
+      {revenueQuery.isLoading ? (
+        <p className="text-sm text-gray-500">Carregando receita por subconta...</p>
+      ) : revenueQuery.isError ? (
+        <div className="bg-white rounded-xl shadow-sm border border-red-100">
+          <QueryError
+            message="Não foi possível carregar a receita por subconta."
+            onRetry={() => void revenueQuery.refetch()}
+            retrying={revenueQuery.isFetching}
+          />
+        </div>
+      ) : revenue && revenue.length > 0 && (
         <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
           {revenue.map((item) => {
             const isDoctor = item.type === 'DOCTOR';
@@ -97,6 +109,16 @@ export default function SplitsPage() {
             {isLoading ? (
               <tr>
                 <td colSpan={7} className="px-6 py-12 text-center text-gray-500">Carregando...</td>
+              </tr>
+            ) : isError ? (
+              <tr>
+                <td colSpan={7} className="px-6 py-6">
+                  <QueryError
+                    message="Não foi possível carregar o histórico de splits."
+                    onRetry={() => void refetch()}
+                    retrying={isFetching}
+                  />
+                </td>
               </tr>
             ) : !history || history.length === 0 ? (
               <tr>

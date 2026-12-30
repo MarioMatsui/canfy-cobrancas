@@ -1,4 +1,4 @@
-import { Injectable, Logger } from '@nestjs/common';
+import { BadRequestException, Injectable, Logger } from '@nestjs/common';
 import { PrismaService } from '../../common/prisma/prisma.service';
 import { UpsertSettingDto } from './settings.dto';
 
@@ -17,7 +17,30 @@ export class SettingsService {
     return setting?.value ?? null;
   }
 
+  /**
+   * `checkout_base_url` é a origem dos links de pagamento entregues aos pacientes: um valor
+   * arbitrário levaria o paciente a um site de terceiros. Aceita somente uma origem HTTPS
+   * (ou localhost em desenvolvimento), sem credenciais, parâmetros ou fragmento.
+   */
+  private assertValidValue(key: string, value: string) {
+    if (key !== 'checkout_base_url') return;
+    let url: URL;
+    try {
+      url = new URL(value);
+    } catch {
+      throw new BadRequestException('checkout_base_url deve ser uma URL válida');
+    }
+    const local = url.hostname === 'localhost' || url.hostname === '127.0.0.1';
+    if (url.protocol !== 'https:' && !(local && url.protocol === 'http:')) {
+      throw new BadRequestException('checkout_base_url deve usar HTTPS');
+    }
+    if (url.username || url.password || url.search || url.hash) {
+      throw new BadRequestException('checkout_base_url não pode conter credenciais, parâmetros ou fragmento');
+    }
+  }
+
   async upsert(dto: UpsertSettingDto) {
+    this.assertValidValue(dto.key, dto.value);
     const setting = await this.prisma.setting.upsert({
       where: { key: dto.key },
       update: { value: dto.value, description: dto.description },

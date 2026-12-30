@@ -36,8 +36,16 @@ export class ExchangeRateService {
    */
   static readonly DISPLAY_CACHE_MS = 30_000;
 
+  /**
+   * A partir desta idade a cotação em cache ainda é devolvida (continua dentro da
+   * janela de 30s), mas uma renovação é disparada em segundo plano. Assim, com
+   * tráfego contínuo, nenhuma leitura de exibição espera pela AwesomeAPI.
+   */
+  static readonly DISPLAY_REFRESH_AHEAD_MS = 20_000;
+
   private displayCache: { quote: UsdBrlQuote; fetchedAt: number } | null = null;
-  private displayInFlight: Promise<UsdBrlQuote> | null = null;
+  /** Consulta ao vivo em andamento, compartilhada por chamadas simultâneas. */
+  private liveInFlight: Promise<UsdBrlQuote> | null = null;
 
   constructor(private readonly config: ConfigService) {}
 
@@ -48,18 +56,33 @@ export class ExchangeRateService {
    */
   async getDisplayUsdBrlQuote(): Promise<UsdBrlQuote> {
     const cached = this.displayCache;
-    if (cached && Date.now() - cached.fetchedAt < ExchangeRateService.DISPLAY_CACHE_MS) {
+    const age = cached ? Date.now() - cached.fetchedAt : Infinity;
+    if (cached && age < ExchangeRateService.DISPLAY_CACHE_MS) {
+      if (age >= ExchangeRateService.DISPLAY_REFRESH_AHEAD_MS) {
+        // Renovação antecipada: a falha é registrada por getUsdBrlQuote() e não afeta
+        // esta leitura; a cotação em cache expira normalmente ao fim da janela.
+        void this.getUsdBrlQuote().catch(() => undefined);
+      }
       return cached.quote;
     }
-    if (!this.displayInFlight) {
-      this.displayInFlight = this.getUsdBrlQuote().finally(() => {
-        this.displayInFlight = null;
-      });
-    }
-    return this.displayInFlight;
+    return this.getUsdBrlQuote();
   }
 
-  async getUsdBrlQuote(): Promise<UsdBrlQuote> {
+  /**
+   * Cotação ao vivo. Chamadas simultâneas compartilham a mesma consulta à AwesomeAPI
+   * (a resposta é sempre de uma consulta em andamento durante a chamada, nunca de
+   * cache); chamadas em sequência consultam de novo.
+   */
+  getUsdBrlQuote(): Promise<UsdBrlQuote> {
+    if (!this.liveInFlight) {
+      this.liveInFlight = this.fetchUsdBrlQuote().finally(() => {
+        this.liveInFlight = null;
+      });
+    }
+    return this.liveInFlight;
+  }
+
+  private async fetchUsdBrlQuote(): Promise<UsdBrlQuote> {
     const controller = new AbortController();
     const timeout = setTimeout(() => controller.abort(), 5_000);
 

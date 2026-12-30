@@ -19,7 +19,7 @@ import { Logger } from '@nestjs/common';
 import { PaymentStatus, Prisma, PrismaClient } from '@prisma/client';
 import { writeFileSync } from 'node:fs';
 import { AsaasApiException, AsaasService } from '../asaas/asaas.service';
-import { PrismaService } from '../common/prisma/prisma.service';
+import { PrismaService, prismaTransactionOptions } from '../common/prisma/prisma.service';
 import {
   applyPaymentState,
   recordStateEvent,
@@ -655,7 +655,7 @@ export async function main(argv = process.argv.slice(2)): Promise<number> {
   loadEnv();
   Logger.overrideLogger(['error', 'warn']);
 
-  const prisma = new PrismaClient() as PrismaService;
+  const prisma = new PrismaClient({ transactionOptions: prismaTransactionOptions() }) as PrismaService;
   try {
     let result: unknown;
     if (args.command === 'split-status-normalize') {
